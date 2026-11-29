@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.1.0](https://github.com/litalico-engineering/eg-r2/compare/2.0.0...2.1.0) - 2026-11-29
+
+### Other Changes
+- add php8.6 support by @tyamahori in https://github.com/litalico-engineering/eg-r2/pull/71
+
 ## [2.0.0](https://github.com/litalico-engineering/eg-r2/compare/1.5.3...2.0.0) - 2026-11-16
 
 ### Other Changes
