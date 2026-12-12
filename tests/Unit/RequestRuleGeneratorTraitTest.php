@@ -36,6 +36,7 @@ class RequestRuleGeneratorTraitTest extends TestCase
     #[Test]
     public function duplicateInputNamesAreRejected(): void
     {
+        setup:
         $request = new class extends FormRequest
         {
             use RequestRuleGeneratorTrait;
@@ -48,14 +49,17 @@ class RequestRuleGeneratorTraitTest extends TestCase
             public string $queryCode;
         };
 
-        $this->expectException(InvalidOpenApiDefinitionException::class);
-        $this->expectExceptionMessage('code: Duplicate field definition.');
-        $request->rules();
+        when:
+        $messages = $this->captureInvalidDefinitionMessages($request);
+
+        then:
+        self::assertSame(['code: Duplicate field definition.'], $messages);
     }
 
     #[Test]
     public function duplicateInlineObjectFieldsAreRejected(): void
     {
+        setup:
         $request = new class extends FormRequest
         {
             use RequestRuleGeneratorTrait;
@@ -67,14 +71,17 @@ class RequestRuleGeneratorTraitTest extends TestCase
             public array $parent;
         };
 
-        $this->expectException(InvalidOpenApiDefinitionException::class);
-        $this->expectExceptionMessage('parent.code: Duplicate field definition.');
-        $request->rules();
+        when:
+        $messages = $this->captureInvalidDefinitionMessages($request);
+
+        then:
+        self::assertSame(['parent.code: Duplicate field definition.'], $messages);
     }
 
     #[Test]
     public function duplicateInlineArrayItemFieldsAreRejected(): void
     {
+        setup:
         $request = new class extends FormRequest
         {
             use RequestRuleGeneratorTrait;
@@ -86,9 +93,11 @@ class RequestRuleGeneratorTraitTest extends TestCase
             public array $parent;
         };
 
-        $this->expectException(InvalidOpenApiDefinitionException::class);
-        $this->expectExceptionMessage('parent.*.code: Duplicate field definition.');
-        $request->rules();
+        when:
+        $messages = $this->captureInvalidDefinitionMessages($request);
+
+        then:
+        self::assertSame(['parent.*.code: Duplicate field definition.'], $messages);
     }
 
     #[Test]
@@ -1119,6 +1128,7 @@ class RequestRuleGeneratorTraitTest extends TestCase
     #[DataProvider('nullableEnumArrayValues')]
     public function nullableEnumArraysValidateExpandedValues(mixed $value, bool $expected): void
     {
+        setup:
         $request = new class extends FormRequest
         {
             use RequestRuleGeneratorTrait;
@@ -1127,8 +1137,10 @@ class RequestRuleGeneratorTraitTest extends TestCase
             public ?string $status = null;
         };
 
+        when:
         $validator = Validator::make(['status' => $value], $request->rules());
 
+        then:
         self::assertSame($expected, $validator->passes());
     }
 
@@ -1149,6 +1161,7 @@ class RequestRuleGeneratorTraitTest extends TestCase
     #[Test]
     public function nullOnlyOrOmittedTypeDoesNotThrowInConsistencyCheck(): void
     {
+        setup:
         $request = new class extends FormRequest
         {
             use RequestRuleGeneratorTrait;
@@ -1160,12 +1173,17 @@ class RequestRuleGeneratorTraitTest extends TestCase
             public ?string $omitted = null;
         };
 
-        self::assertSame(['nullOnly' => ['nullable'], 'omitted' => ['nullable']], $request->rules());
+        when:
+        $rules = $request->rules();
+
+        then:
+        self::assertSame(['nullOnly' => ['nullable'], 'omitted' => ['nullable']], $rules);
     }
 
     #[Test]
     public function nullableEnumArraysValidateNestedIntegerItems(): void
     {
+        setup:
         $request = new class extends FormRequest
         {
             use RequestRuleGeneratorTrait;
@@ -1178,8 +1196,10 @@ class RequestRuleGeneratorTraitTest extends TestCase
             public array $statuses;
         };
 
+        when:
         $rules = $request->rules();
 
+        then:
         self::assertTrue(Validator::make(['statuses' => [0, 1, null]], $rules)->passes());
         self::assertSame(
             ['statuses.1'],
