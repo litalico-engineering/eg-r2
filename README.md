@@ -212,11 +212,13 @@ For each property, the trait uses:
 
 Validation rule keys use `Property.property` when provided, then `Parameter.name`
 with a trailing `[]` removed, and otherwise the PHP property name. `title` is a
-display label, not a rule key. Duplicate generated rule keys, including those
-within inline objects and arrays, are rejected with an
-`InvalidOpenApiDefinitionException` instead of discarding validation rules.
-Applying both `Property` and `Schema` to the same PHP property also raises this
-exception when they generate the same rule key.
+display label, not a rule key. Inline `Property` definitions inside object
+`properties` or array `items` must declare a non-empty `property` name.
+Duplicate generated rule keys, including those within inline objects and arrays,
+are rejected with an `InvalidOpenApiDefinitionException` instead of discarding
+validation rules. Applying both `Property` and `Schema` (or multiple `Schema`
+attributes) to the same PHP property also raises this exception when they
+generate the same rule key.
 
 #### Custom Attributes Extending `Property`
 

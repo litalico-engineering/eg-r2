@@ -18,7 +18,6 @@ use OpenApi\Attributes\Parameter;
 use OpenApi\Attributes\Property;
 use OpenApi\Attributes\Schema;
 use OpenApi\Generator;
-use ReflectionAttribute;
 use ReflectionClass;
 use ReflectionException;
 use ReflectionNamedType;
@@ -80,74 +79,29 @@ trait RequestRuleGeneratorTrait
 
                 $reflectionAttributes = $nestedClass->getAttributes(Schema::class);
                 if ($reflectionAttributes !== []) {
-                    /** @var Schema $nestedSchema */
-                    $nestedSchema = $reflectionAttributes[0]->newInstance();
-
                     $parentNames = [FieldNameResolver::resolve($phpProperty)];
                     foreach ($nestedClass->getProperties() as $innerProperty) {
-                        $attributeProperties = $innerProperty->getAttributes(Property::class, ReflectionAttribute::IS_INSTANCEOF);
-                        if ($attributeProperties !== []) {
-                            /** @var Property $nestedSchemaProperty */
-                            $nestedSchemaProperty = $attributeProperties[0]->newInstance();
-
-                            if ($nestedSchemaProperty->property === Generator::UNDEFINED || $nestedSchemaProperty->property === '') { /** @phpstan-ignore-line */
-                                $nestedSchemaProperty->property = FieldNameResolver::resolve($innerProperty);
-                            }
-
-                            $rules = $this->mergeRules($rules, $this->parseSchema($nestedSchemaProperty, $parentNames, $nestedRequires));
+                        if (!$innerProperty->isPublic()) {
+                            continue;
                         }
+
+                        list($nestedRules) = $this->collectPropertyRules($innerProperty, $parentNames, $nestedRequires);
+                        $rules = $this->mergeRules($rules, $nestedRules);
                     }
 
                     continue;
                 }
             }
 
-            /** var Schema $schema */
-            $schema = null;
-            /** var Parameter $parameter */
-            $parameter = null;
-            foreach ($phpProperty->getAttributes() as $attribute) {
-                $obj = $attribute->newInstance();
-
-                if ($obj instanceof Property) {
-                    if ($obj->property === Generator::UNDEFINED || $obj->property === '') { /** @phpstan-ignore-line */
-                        $obj->property = FieldNameResolver::resolve($phpProperty);
-                    }
-                    $rules = $this->mergeRules($rules, $this->parseSchema($obj, requires: $requires));
-                    $errorMessages = [
-                        ...$errorMessages,
-                        ...$this->checkDiffInPropertyAndSchema(
-                            $phpProperty,
-                            SchemaTypeResolver::acceptsNull($obj),
-                            SchemaTypeResolver::baseType($obj)
-                        ),
-                    ];
-                } elseif ($obj instanceof Schema) {
-                    $schema = $obj;
-                } elseif ($obj instanceof Parameter) {
-                    $parameter = $obj;
-                }
-            }
-            if ($schema !== null) {
-                $schema->title = FieldNameResolver::resolve($phpProperty);
-                // Combination of Schema and Parameter is processed after merging.
-                if ($parameter !== null) {
-                    if ($parameter->required === true) {
-                        $requires[] = $schema->title;
-                    }
-                    // Manual copy because subsequent merge process does not include x
-                    if ($parameter->x !== Generator::UNDEFINED) {   /** @phpstan-ignore-line */
-                        $schema->x = $parameter->x;
-                    }
-                    $schema->merge([$parameter]);
-                }
-                $rules = $this->mergeRules($rules, $this->parseSchema($schema, requires: $requires));
+            list($propertyRules, $definedSchemas) = $this->collectPropertyRules($phpProperty, [], $requires);
+            $rules = $this->mergeRules($rules, $propertyRules);
+            foreach ($definedSchemas as $definedSchema) {
                 $errorMessages = [
                     ...$errorMessages,
                     ...$this->checkDiffInPropertyAndSchema(
                         $phpProperty,
-                        SchemaTypeResolver::acceptsNull($schema),
-                        SchemaTypeResolver::baseType($schema)
+                        SchemaTypeResolver::acceptsNull($definedSchema),
+                        SchemaTypeResolver::baseType($definedSchema)
                     ),
                 ];
             }
@@ -159,6 +113,66 @@ trait RequestRuleGeneratorTrait
         }
 
         return $rules;
+    }
+
+    /**
+     * @param array<string> $parentNames
+     * @param array<string> $requires
+     * @return array{array<string, list<ValidationRule|Enum|In|int|string>>, list<AnnotationSchema>}
+     */
+    private function collectPropertyRules(
+        ReflectionProperty $phpProperty,
+        array $parentNames,
+        array $requires,
+    ): array {
+        $rules = [];
+        $definedSchemas = [];
+        /** @var list<Schema> $schemas */
+        $schemas = [];
+        /** @var list<Parameter> $parameters */
+        $parameters = [];
+
+        foreach ($phpProperty->getAttributes() as $attribute) {
+            $obj = $attribute->newInstance();
+
+            if ($obj instanceof Property) {
+                if ($obj->property === Generator::UNDEFINED || $obj->property === '') { /** @phpstan-ignore-line */
+                    $obj->property = FieldNameResolver::resolveParameterOrPhpName($phpProperty);
+                }
+                $rules = $this->mergeRules($rules, $this->parseSchema($obj, $parentNames, $requires));
+                $definedSchemas[] = $obj;
+            } elseif ($obj instanceof Schema) {
+                $schemas[] = $obj;
+            } elseif ($obj instanceof Parameter) {
+                $parameters[] = $obj;
+            }
+        }
+
+        $parameterTargets = $parameters !== [] ? $parameters : [null];
+        foreach ($schemas as $schema) {
+            foreach ($parameterTargets as $parameter) {
+                $targetSchema = clone $schema;
+                $targetSchema->title = $parameter !== null
+                    ? FieldNameResolver::resolveParameterName($parameter, $phpProperty)
+                    : $phpProperty->getName();
+                $schemaRequires = $requires;
+                // Combination of Schema and Parameter is processed after merging.
+                if ($parameter !== null) {
+                    if ($parameter->required === true) {
+                        $schemaRequires[] = $targetSchema->title;
+                    }
+                    // Manual copy because subsequent merge process does not include x
+                    if ($parameter->x !== Generator::UNDEFINED) {   /** @phpstan-ignore-line */
+                        $targetSchema->x = $parameter->x;
+                    }
+                    $targetSchema->merge([$parameter]);
+                }
+                $rules = $this->mergeRules($rules, $this->parseSchema($targetSchema, $parentNames, $schemaRequires));
+                $definedSchemas[] = $targetSchema;
+            }
+        }
+
+        return [$rules, $definedSchemas];
     }
 
     /**
@@ -273,10 +287,11 @@ trait RequestRuleGeneratorTrait
             // Set rules for child elements contained in array
             $parentNames[] = $this->getPropertyName($schema) . '.*';
             if ($schema->items->properties !== Generator::UNDEFINED) {  /** @phpstan-ignore-line */
+                /** @phpstan-ignore-next-line To determine the default value Generator::UNDEFINED */
+                $itemRequires = is_array($schema->items->required) ? $schema->items->required : [];
                 foreach ($schema->items->properties as $innerProperty) {
-                    /** @phpstan-ignore-next-line To determine the default value Generator::UNDEFINED */
-                    $requires = is_array($schema->items->required) ? $schema->items->required : [];
-                    $result = $this->mergeRules($result, $this->parseSchema($innerProperty, $parentNames, $requires));
+                    $this->assertInlinePropertyHasName($innerProperty, $parentNames);
+                    $result = $this->mergeRules($result, $this->parseSchema($innerProperty, $parentNames, $itemRequires));
                 }
                 /** @phpstan-ignore-next-line To determine the default value Generator::UNDEFINED */
             } else {
@@ -287,10 +302,11 @@ trait RequestRuleGeneratorTrait
             $propertyName = $this->getPropertyName($schema);
             $result += $this->convertRule($schema, $parentNames, in_array($propertyName, $requires, true));
             $parentNames[] = $propertyName;
+            /** @phpstan-ignore-next-line To determine the default value Generator::UNDEFINED */
+            $objectRequires = is_array($schema->required) ? $schema->required : [];
             foreach ($schema->properties as $innerProperty) {
-                /** @phpstan-ignore-next-line To determine the default value Generator::UNDEFINED */
-                $requires = is_array($schema->required) ? $schema->required : [];
-                $result = $this->mergeRules($result, $this->parseSchema($innerProperty, $parentNames, $requires));
+                $this->assertInlinePropertyHasName($innerProperty, $parentNames);
+                $result = $this->mergeRules($result, $this->parseSchema($innerProperty, $parentNames, $objectRequires));
             }
         } else {
             $required = in_array($this->getPropertyName($schema), $requires, true);
@@ -298,6 +314,18 @@ trait RequestRuleGeneratorTrait
         }
 
         return $result;
+    }
+
+    /**
+     * @param array<string> $parentNames
+     */
+    private function assertInlinePropertyHasName(AnnotationSchema $schema, array $parentNames): void
+    {
+        if (!$schema instanceof Property || $schema->property === Generator::UNDEFINED || $schema->property === '') { /** @phpstan-ignore-line */
+            $parentPath = implode('.', $parentNames);
+
+            throw new InvalidOpenApiDefinitionException(["{$parentPath}: Inline property name is required."]);
+        }
     }
 
     /**

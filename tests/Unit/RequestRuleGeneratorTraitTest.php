@@ -29,6 +29,7 @@ use Tests\TestCase;
  * Testing of Validation Rule Generation Trait
  */
 #[CoversTrait(RequestRuleGeneratorTrait::class)]
+#[CoversClass(FieldNameResolver::class)]
 #[CoversClass(Integer::class)]
 class RequestRuleGeneratorTraitTest extends TestCase
 {
@@ -88,6 +89,187 @@ class RequestRuleGeneratorTraitTest extends TestCase
         $this->expectException(InvalidOpenApiDefinitionException::class);
         $this->expectExceptionMessage('parent.*.code: Duplicate field definition.');
         $request->rules();
+    }
+
+    #[Test]
+    public function unnamedInlineObjectPropertyIsRejectedInsteadOfUsingUndefinedSentinel(): void
+    {
+        setup:
+        $request = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[Property('parent', required: ['code'], properties: [
+                new Property(title: 'code', type: 'string', maxLength: 3),
+            ], type: 'object')]
+            public array $parent;
+        };
+
+        when:
+        $messages = $this->captureInvalidDefinitionMessages($request);
+
+        then:
+        self::assertSame(['parent: Inline property name is required.'], $messages);
+    }
+
+    #[Test]
+    public function emptyInlineArrayItemPropertyIsRejected(): void
+    {
+        setup:
+        $request = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[Property('parent', type: 'array', items: new Items(properties: [
+                new Property(property: '', type: 'string', maxLength: 3),
+            ], type: 'object'))]
+            public array $parent;
+        };
+
+        when:
+        $messages = $this->captureInvalidDefinitionMessages($request);
+
+        then:
+        self::assertSame(['parent.*: Inline property name is required.'], $messages);
+    }
+
+    #[Test]
+    public function nonPropertyInlineObjectSchemaIsRejectedInsteadOfUsingTitle(): void
+    {
+        setup:
+        $request = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[Property('parent', properties: [
+                new \OpenApi\Attributes\Schema(title: 'sneaky', type: 'string'),
+            ], type: 'object')]
+            public array $parent;
+        };
+
+        when:
+        $messages = $this->captureInvalidDefinitionMessages($request);
+
+        then:
+        self::assertSame(['parent: Inline property name is required.'], $messages);
+    }
+
+    #[Test]
+    public function duplicateSchemasOnSamePhpPropertyAreRejected(): void
+    {
+        setup:
+        $request = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[\OpenApi\Attributes\Schema(type: 'string', minLength: 2)]
+            #[\OpenApi\Attributes\Schema(type: 'string', maxLength: 3)]
+            public string $code;
+        };
+
+        when:
+        $messages = $this->captureInvalidDefinitionMessages($request);
+
+        then:
+        self::assertSame(['code: Duplicate field definition.'], $messages);
+    }
+
+    #[Test]
+    public function propertyAndSchemaWithSameGeneratedKeyOnSamePhpPropertyAreRejected(): void
+    {
+        setup:
+        $request = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[Property(property: 'code', type: 'string')]
+            #[\OpenApi\Attributes\Schema(type: 'string', maxLength: 3)]
+            public string $code;
+        };
+
+        when:
+        $messages = $this->captureInvalidDefinitionMessages($request);
+
+        then:
+        self::assertSame(['code: Duplicate field definition.'], $messages);
+    }
+
+    #[Test]
+    public function propertyAndSchemaWithDistinctGeneratedKeysOnSamePhpPropertyAreBothKept(): void
+    {
+        setup:
+        $request = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[Property(property: 'body_code', type: 'string')]
+            #[Parameter(name: 'query_code', in: 'query', required: true)]
+            #[\OpenApi\Attributes\Schema(type: 'string', maxLength: 3)]
+            public string $phpCode;
+        };
+
+        when:
+        $rules = $request->rules();
+
+        then:
+        self::assertSame([
+            'body_code' => ['string'],
+            'query_code' => ['required', 'string', 'max:3'],
+        ], $rules);
+    }
+
+    #[Test]
+    public function duplicateParametersWithSameResolvedKeyOnSchemaPropertyAreRejected(): void
+    {
+        setup:
+        $request = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[Parameter(name: 'code', in: 'query', required: true)]
+            #[Parameter(name: '', in: 'header')]
+            #[\OpenApi\Attributes\Schema(type: 'string', maxLength: 3)]
+            public string $code;
+        };
+
+        when:
+        $messages = $this->captureInvalidDefinitionMessages($request);
+
+        then:
+        self::assertSame(['code: Duplicate field definition.'], $messages);
+    }
+
+    #[Test]
+    public function duplicateDefinitionsOnNestedSchemaClassPropertyAreRejected(): void
+    {
+        setup:
+        $request = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[Property(property: 'parent')]
+            public DuplicateNestedFieldObject $nested;
+        };
+
+        when:
+        $messages = $this->captureInvalidDefinitionMessages($request);
+
+        then:
+        self::assertSame(['parent.code: Duplicate field definition.'], $messages);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function captureInvalidDefinitionMessages(FormRequest $request): array
+    {
+        try {
+            $request->rules();
+        } catch (InvalidOpenApiDefinitionException $exception) {
+            return $exception->getMessages();
+        }
+
+        self::fail('Expected InvalidOpenApiDefinitionException was not thrown.');
     }
 
     public static function setUpBeforeClass(): void
@@ -662,6 +844,34 @@ class RequestRuleGeneratorTraitTest extends TestCase
     }
 
     #[Test]
+    public function emptyOrBracketOnlyParameterNameFallsBackToPhpPropertyName(): void
+    {
+        setup:
+        $request = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[Parameter(name: '', in: 'query'), \OpenApi\Attributes\Schema(type: 'string', maxLength: 3)]
+            public string $code;
+
+            #[Parameter(name: '[]', in: 'query'), \OpenApi\Attributes\Schema(type: 'array', items: new Items(type: 'string'))]
+            public array $items;
+        };
+
+        when:
+        $rules = $request->rules();
+
+        then:
+        self::assertSame([
+            'code' => ['string', 'max:3'],
+            'items' => ['array'],
+            'items.*' => ['string'],
+        ], $rules);
+        self::assertFalse(Validator::make(['code' => 'long', 'items' => ['ok']], $rules)->passes());
+        self::assertFalse(Validator::make(['code' => 'abc', 'items' => [123]], $rules)->passes());
+    }
+
+    #[Test]
     public function nestedPropertiesUseInputNamesInsteadOfTitles(): void
     {
         setup:
@@ -677,9 +887,12 @@ class RequestRuleGeneratorTraitTest extends TestCase
         $rules = $request->rules();
 
         then:
-        self::assertSame([
+        self::assertEquals([
             'parent.code' => ['required_with:parent', 'string'],
             'parent.realName' => ['string'],
+            'parent.schemaCode' => ['required_with:parent', 'string', 'max:3'],
+            'parent.tags' => ['required_with:parent', 'array'],
+            'parent.tags.*' => [new Integer(), 'integer'],
         ], $rules);
     }
 
@@ -984,7 +1197,7 @@ class FieldNameRequiredRequest extends FormRequest
     public string $code;
 }
 
-#[\OpenApi\Attributes\Schema(required: ['code'])]
+#[\OpenApi\Attributes\Schema(required: ['code', 'schemaCode'])]
 class FieldNameNestedObject
 {
     #[Property(property: 'code', title: 'Label', type: 'string')]
@@ -992,6 +1205,23 @@ class FieldNameNestedObject
 
     #[Property(title: 'label', type: 'string')]
     public string $realName;
+
+    #[\OpenApi\Attributes\Schema(title: 'Schema label', type: 'string', maxLength: 3)]
+    public string $schemaCode;
+
+    #[Parameter(name: 'tags[]', in: 'query', required: true), \OpenApi\Attributes\Schema(type: 'array', items: new Items(type: 'integer'))]
+    public array $tagValues;
+
+    #[Property(property: 'hidden', type: 'string')]
+    protected string $hidden = '';
+}
+
+#[\OpenApi\Attributes\Schema]
+class DuplicateNestedFieldObject
+{
+    #[Property(type: 'string')]
+    #[\OpenApi\Attributes\Schema(type: 'string', maxLength: 3)]
+    public string $code;
 }
 
 // This is a test class for "Property/Schema combination can be converted". Because it cannot be defined in the class attribute anonymous class
