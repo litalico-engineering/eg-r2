@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.1.1](https://github.com/litalico-engineering/eg-r2/compare/2.1.0...2.1.1) - 2026-12-13
+
+### Other Changes
+- chore: bump rector to 2.9.4 to fix phpdoc-parser conflict with PHPStan 2.4 by @tyamahori in https://github.com/litalico-engineering/eg-r2/pull/108
+
 ## [2.1.0](https://github.com/litalico-engineering/eg-r2/compare/2.0.0...2.1.0) - 2026-11-29
 
 ### Other Changes
