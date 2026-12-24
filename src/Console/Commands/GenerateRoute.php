@@ -148,8 +148,7 @@ class GenerateRoute extends Command
      */
     private function generateRoutes(array $controllers, string $group, array &$names): string
     {
-        // The compiled matcher takes the first match, including implicit HEAD on GET.
-        $batches = [[], []];
+        $batches = [];
         foreach ($controllers as $controller) {
             $reflection = new ReflectionClass($controller);
             if (!$reflection->isInstantiable()) {
@@ -170,17 +169,20 @@ class GenerateRoute extends Command
                     }
                     $names[$fullName] = $source;
                     $middlewares = $this->resolveOperationMiddlewares($operation, $operation->path, $action);
-                    $batch = $operation->method === 'head' ? 0 : 1;
+                    $batch = $this->registrationOrder($operation);
                     $batches[$batch][$controller][] = $this->convertOperation($operation, $method, $name, $middlewares);
                 }
             }
         }
 
-        $bodies = $batches[0] === [] ? '' : '$heads = [];' . "\n";
-        foreach ($batches as $index => $batch) {
+        $hasHeads = false;
+        $bodies = '';
+        ksort($batches);
+        foreach ($batches as $order => $batch) {
             foreach ($batch as $controller => $operations) {
                 $closure = new Closure();
-                if ($index === 0) {
+                if (str_ends_with($order, '.head')) {
+                    $hasHeads = true;
                     $closure->addUse('heads')->setReference();
                 }
                 $closure->setBody(implode('', $operations));
@@ -188,11 +190,24 @@ class GenerateRoute extends Command
             }
         }
         // Restore the uncached HEAD lookup without changing the compilation order.
-        if ($batches[0] !== []) {
+        if ($hasHeads) {
+            $bodies = '$heads = [];' . "\n" . $bodies;
             $bodies .= 'foreach ($heads as $head) { Route::getRoutes()->add($head); }' . "\n";
         }
 
         return $bodies;
+    }
+
+    private function registrationOrder(Operation $operation): string
+    {
+        // Lexical order puts static segments before templates at the first difference.
+        $order = '';
+        foreach (explode('/', trim($operation->path, '/')) as $segment) {
+            $order .= str_contains($segment, '{') ? 'T' : 'S';
+        }
+
+        // The compiled matcher must see explicit HEAD before GET's implicit HEAD.
+        return $order . ($operation->method === 'head' ? '.head' : '.other');
     }
 
     /**

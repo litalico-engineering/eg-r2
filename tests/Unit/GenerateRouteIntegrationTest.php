@@ -14,6 +14,7 @@ use Tests\Fixtures\Routes\ChildController;
 use Tests\Fixtures\Routes\DuplicateController;
 use Tests\Fixtures\Routes\ItemController;
 use Tests\Fixtures\Routes\ParentController;
+use Tests\Fixtures\Routes\ProfileController;
 use Tests\Fixtures\Routes\QueryController;
 use Tests\Fixtures\Routes\VerbController;
 use Tests\Fixtures\Security\ResourceController;
@@ -35,6 +36,16 @@ class GenerateRouteIntegrationTest extends TestCase
         $this->loadRoutes([AbstractController::class, ChildController::class]);
         $this->get('/parent')->assertContent(ChildController::class);
         $this->get('/inherited')->assertContent(ChildController::class);
+    }
+
+    #[Test]
+    public function concrete_paths_win_within_and_across_controllers(): void
+    {
+        $this->loadRoutes([ResourceController::class, ProfileController::class]);
+        $this->get('/resources/me')->assertContent('me');
+        $this->get('/users/current')->assertContent('current user');
+        $this->get('/users/42')->assertContent('42');
+        self::assertSame('show', app('router')->getRoutes()->match(Request::create('/resources/42'))->getActionMethod());
     }
 
     #[Test]
