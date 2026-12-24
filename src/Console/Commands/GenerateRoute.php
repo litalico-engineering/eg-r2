@@ -13,6 +13,7 @@ use Nette\PhpGenerator\PhpFile;
 use Nette\PhpGenerator\PsrPrinter;
 use OpenApi\Annotations\Operation;
 use OpenApi\Generator;
+use ReflectionAttribute;
 use ReflectionClass;
 use ReflectionException;
 use RuntimeException;
@@ -98,10 +99,7 @@ class GenerateRoute extends Command
             $group = is_string($group) ? $this->normalizeRouteNameGroup($group) : '';
 
             $closure = new Closure();
-            $bodies = '';
-            foreach ($controllers as $controller) {
-                $bodies .= $this->generateRoute($controller);
-            }
+            $bodies = $this->generateRoutes($controllers);
             if (empty($bodies)) {
                 continue;
             }
@@ -139,33 +137,39 @@ class GenerateRoute extends Command
         return "{$group}.";
     }
 
-    /**
-     * @param class-string $controller The fully qualified class name of the controller.
-     * @return Literal|null Returns a Literal object representing the route group for the controller, or null if no routes were generated.
-     * @throws ReflectionException
-     */
-    private function generateRoute(string $controller): ?Literal
+    /** @param list<class-string> $controllers */
+    private function generateRoutes(array $controllers): string
     {
-        $methods = (new ReflectionClass($controller))->getMethods();
-
-        $closure = new Closure();
-        $bodies = '';
-        foreach ($methods as $method) {
-            $attributes = $method->getAttributes();
-
-            foreach ($attributes as $attribute) {
-                $instance = $attribute->newInstance();
-
-                if ($instance instanceof Operation) {
-                    $middlewares = $this->resolveOperationMiddlewares($instance, $instance->path, $method->getName());
-                    $bodies .= $this->convertOperation($instance, $method->getName(), $middlewares);
+        // Laravel also registers HEAD for GET, so explicit HEAD must win last.
+        $batches = [[], []];
+        foreach ($controllers as $controller) {
+            foreach ((new ReflectionClass($controller))->getMethods() as $method) {
+                foreach ($method->getAttributes(Operation::class, ReflectionAttribute::IS_INSTANCEOF) as $attribute) {
+                    $operation = $attribute->newInstance();
+                    $action = $method->getName();
+                    $middlewares = $this->resolveOperationMiddlewares($operation, $operation->path, $action);
+                    $batch = $operation->method === 'head' ? 1 : 0;
+                    $batches[$batch][$controller][] = $this->convertOperation($operation, $action, $middlewares);
                 }
             }
         }
-        if (empty($bodies)) {
-            return null;
+
+        $bodies = '';
+        foreach ($batches as $batch) {
+            foreach ($batch as $controller => $operations) {
+                $bodies .= $this->controllerGroup($controller, implode('', $operations));
+            }
         }
 
+        return $bodies;
+    }
+
+    /**
+     * @param class-string $controller The fully qualified class name of the controller.
+     */
+    private function controllerGroup(string $controller, string $bodies): Literal
+    {
+        $closure = new Closure();
         $closure->setBody($bodies);
         $printClosure = (new PsrPrinter)->printClosure($closure);
         // ? is the target of replacement, so escape
@@ -198,7 +202,10 @@ class GenerateRoute extends Command
             ? $action
             : $operation->operationId;
 
-        $literal = "Route::{$operation->method}(?,?)->name(?)";
+        $literal = match ($operation->method) {
+            'head', 'trace', 'query' => "Route::match(['" . strtoupper($operation->method) . "'],?,?)->name(?)",
+            default => "Route::{$operation->method}(?,?)->name(?)",
+        };
         $arguments = [$path, $action, $operationId];
 
         if ($middlewares !== []) {
