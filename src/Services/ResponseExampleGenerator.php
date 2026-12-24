@@ -44,6 +44,7 @@ use function preg_match;
 use function preg_match_all;
 use function range;
 use function round;
+use function rtrim;
 use function serialize;
 use function sprintf;
 use function str_contains;
@@ -385,7 +386,7 @@ final class ResponseExampleGenerator
                 if ($schema->exclusiveMinimum && $minimum === null) {
                     $this->invalid($path, 'exclusiveMinimum requires minimum when expressed as a boolean.');
                 }
-                if ($schema->exclusiveMinimum) {
+                if ($schema->exclusiveMinimum && (!$integer || (float) $minimum === (float) $schema->minimum)) {
                     $minimum = $this->step($minimum, 1, $integer, $path);
                 }
             } else {
@@ -398,7 +399,7 @@ final class ResponseExampleGenerator
                 if ($schema->exclusiveMaximum && $maximum === null) {
                     $this->invalid($path, 'exclusiveMaximum requires maximum when expressed as a boolean.');
                 }
-                if ($schema->exclusiveMaximum) {
+                if ($schema->exclusiveMaximum && (!$integer || (float) $maximum === (float) $schema->maximum)) {
                     $maximum = $this->step($maximum, -1, $integer, $path);
                 }
             } else {
@@ -407,8 +408,8 @@ final class ResponseExampleGenerator
             }
         }
 
-        $minimum ??= $maximum === null ? 0 : $maximum - self::DEFAULT_NUMBER_SPAN;
-        $maximum ??= $minimum + self::DEFAULT_NUMBER_SPAN;
+        $minimum ??= $maximum === null ? 0 : max($maximum, PHP_INT_MIN + self::DEFAULT_NUMBER_SPAN) - self::DEFAULT_NUMBER_SPAN;
+        $maximum ??= min($minimum, PHP_INT_MAX - self::DEFAULT_NUMBER_SPAN) + self::DEFAULT_NUMBER_SPAN;
         if ($minimum > $maximum) {
             $this->invalid($path, 'Numeric minimum is greater than maximum.');
         }
@@ -481,8 +482,7 @@ final class ResponseExampleGenerator
         $value = match ($format) {
             'date' => $this->randomDate()->format('Y-m-d'),
             'date-time' => $this->randomDate()->format('Y-m-d\TH:i:s\Z'),
-            // '@example.com' is 12 characters; size the local part so the bounds are met when they can be.
-            'email' => $this->randomString(max(1, $minimum - 12), max(1, ($maximum ?? max($minimum, 20)) - 12)) . '@example.com',
+            'email' => $this->randomEmail($minimum, $maximum),
             'uuid' => $this->randomUuid(),
             default => $this->randomString($minimum, $maximum ?? ($minimum + self::DEFAULT_LENGTH_SPAN)),
         };
@@ -506,6 +506,18 @@ final class ResponseExampleGenerator
         }
 
         return $value;
+    }
+
+    private function randomEmail(int $minimum, ?int $maximum): string
+    {
+        $maximum ??= max($minimum, 20);
+        $domain = match (true) {
+            $maximum >= 13 => '@example.com',
+            $maximum >= 6 => '@b.co',
+            default => '@b.c',
+        };
+
+        return $this->randomString(max(1, $minimum - strlen($domain)), min(64, $maximum - strlen($domain))) . $domain;
     }
 
     private function randomString(int $minimum, int $maximum): string
@@ -550,7 +562,12 @@ final class ResponseExampleGenerator
             $this->invalid($path, sprintf('Pattern "%s" uses unsupported syntax: only ASCII patterns are supported.', $pattern));
         }
         $body = str_starts_with($pattern, '^') ? substr($pattern, 1) : $pattern;
-        $body = str_ends_with($body, '$') ? substr($body, 0, -1) : $body;
+        if (str_ends_with($body, '$')) {
+            $prefix = substr($body, 0, -1);
+            if ((strlen($prefix) - strlen(rtrim($prefix, '\\'))) % 2 === 0) {
+                $body = $prefix;
+            }
+        }
         $tokenPattern = '/(\[[^\]]+\]|\\\\[dws]|\\\\.|[^\\\\\[\]{}+*?()|])(\{(\d+)(?:,(\d*))?\}|[+*?])?/u';
         $matched = preg_match_all($tokenPattern, $body, $tokens, PREG_SET_ORDER);
         if ($matched === false || $matched === 0) {

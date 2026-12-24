@@ -111,7 +111,11 @@ class ResponseExampleGeneratorTest extends TestCase
      */
     public static function emailLengthBounds(): iterable
     {
-        yield 'shortest possible address' => [13, 13];
+        yield 'five characters' => [5, 5];
+        yield 'short domain' => [1, 6];
+        yield 'eight characters' => [8, 8];
+        yield 'twelve characters' => [12, 12];
+        yield 'shortest example.com address' => [13, 13];
         yield 'exact length' => [15, 15];
         yield 'long exact length' => [30, 30];
         yield 'minimum below the domain length' => [1, 19];
@@ -130,7 +134,9 @@ class ResponseExampleGeneratorTest extends TestCase
 
         self::assertIsString($email);
         self::assertNotFalse(filter_var($email, FILTER_VALIDATE_EMAIL), $email);
-        self::assertStringEndsWith('@example.com', $email);
+        if ($maxLength === null || $maxLength >= 13) {
+            self::assertStringEndsWith('@example.com', $email);
+        }
         self::assertGreaterThanOrEqual($minLength, strlen($email));
         self::assertLessThanOrEqual($maxLength ?? PHP_INT_MAX, strlen($email));
     }
@@ -235,6 +241,10 @@ class ResponseExampleGeneratorTest extends TestCase
      */
     public static function exactIntegerBounds(): iterable
     {
+        yield 'only lower limit' => [new SchemaAttribute(type: 'integer', minimum: PHP_INT_MAX), PHP_INT_MAX];
+        yield 'only upper limit' => [new SchemaAttribute(type: 'integer', maximum: PHP_INT_MIN), PHP_INT_MIN];
+        yield 'fractional boolean minimum' => [new SchemaAttribute(type: 'integer', minimum: 2.5, exclusiveMinimum: true, maximum: 3.5), 3];
+        yield 'fractional boolean maximum' => [new SchemaAttribute(type: 'integer', minimum: -3.5, maximum: -2.5, exclusiveMaximum: true), -3];
         yield 'PHP_INT_MAX' => [new SchemaAttribute(type: 'integer', maximum: PHP_INT_MAX, minimum: PHP_INT_MAX), PHP_INT_MAX];
         yield 'PHP_INT_MIN' => [new SchemaAttribute(type: 'integer', maximum: PHP_INT_MIN, minimum: PHP_INT_MIN), PHP_INT_MIN];
         // OAS 3.1 numeric exclusive bounds on integers round inward.
@@ -295,6 +305,7 @@ class ResponseExampleGeneratorTest extends TestCase
         yield 'open range' => ['^\d{3,}$', 10, null];
         yield 'optional and star' => ['^a?b*c$', null, null];
         yield 'escaped literal and word class' => ['^\w{2}\.[A-F0-9-]{1,4}$', null, 6];
+        yield 'literal dollar' => ['^price\$', 6, 6];
         yield 'unanchored' => ['x[0-9]', null, null];
     }
 
