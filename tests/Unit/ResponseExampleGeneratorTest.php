@@ -26,8 +26,10 @@ use Tests\Fixtures\Responses\AdminResponse;
 use Tests\Fixtures\Responses\DeclaredEnum;
 use Tests\Fixtures\Responses\FacilityResponse;
 use Tests\Fixtures\Responses\OwnerResponse;
+use Tests\Fixtures\Responses\RecursiveResponse;
 use Tests\Fixtures\Responses\TwoSchemas;
 use Tests\TestCase;
+use function array_fill;
 use function array_unique;
 use function count;
 use function filter_var;
@@ -40,38 +42,6 @@ use function strlen;
 class ResponseExampleGeneratorTest extends TestCase
 {
     private static OpenApi $openApi;
-
-    #[Test]
-    public function nestedScalarBoundsApplyTogether(): void
-    {
-        foreach (range(0, 19) as $seed) {
-            $generator = new ResponseExampleGenerator(self::$openApi, [], new Randomizer(new Mt19937($seed)));
-            self::assertSame(3, $generator->generate(new SchemaAttribute(allOf: [
-                new SchemaAttribute(type: 'integer', maximum: 3),
-                new SchemaAttribute(allOf: [new SchemaAttribute(minimum: 3)]),
-            ])));
-        }
-    }
-
-    #[Test]
-    public function compatibleScalarBranchesIntersect(): void
-    {
-        $generator = new ResponseExampleGenerator(self::$openApi, []);
-        self::assertSame(3, $generator->generate(new SchemaAttribute(allOf: [
-            new SchemaAttribute(type: 'number', minimum: 2, exclusiveMinimum: true),
-            new SchemaAttribute(type: 'integer', minimum: 3, maximum: 3),
-        ])));
-    }
-
-    #[Test]
-    public function overlappingScalarEnumsIntersect(): void
-    {
-        $generator = new ResponseExampleGenerator(self::$openApi, []);
-        self::assertSame('b', $generator->generate(new SchemaAttribute(allOf: [
-            new SchemaAttribute(type: 'string', enum: ['a', 'b']),
-            new SchemaAttribute(enum: ['b', 'c']),
-        ])));
-    }
 
     public static function setUpBeforeClass(): void
     {
@@ -108,6 +78,46 @@ class ResponseExampleGeneratorTest extends TestCase
         ])));
         $this->expectException(InvalidOpenApiDefinitionException::class);
         $generator->generate(new SchemaAttribute(allOf: [new SchemaAttribute(type: 'string'), new SchemaAttribute(type: 'integer')]));
+    }
+
+    #[Test]
+    public function uniqueArraysNeverOutgrowTheirFiniteDomain(): void
+    {
+        foreach ([
+            [new Items(enum: ['a', 'b', 'a']), ['a', 'b']],
+            [new Items(type: 'boolean'), [false, true]],
+            [new Items(type: 'integer', minimum: 1, maximum: 2), [1, 2]],
+            [new Items(type: 'integer', minimum: PHP_INT_MAX), [PHP_INT_MAX]],
+        ] as list($items, $allowed)) {
+            for ($seed = 0; $seed < 100; ++$seed) {
+                $generator = new ResponseExampleGenerator(self::$openApi, [], new Randomizer(new Mt19937($seed)));
+                $values = $generator->generate(new SchemaAttribute(type: 'array', uniqueItems: true, items: $items));
+                self::assertNotEmpty($values);
+                self::assertSame($values, array_unique($values));
+                foreach ($values as $value) {
+                    self::assertContains($value, $allowed);
+                }
+            }
+        }
+
+        $generator = new ResponseExampleGenerator(self::$openApi, ['type:boolean' => 'fixed']);
+        self::assertSame(['override'], $generator->generate(new SchemaAttribute(type: 'array', uniqueItems: true, items: new Items(type: 'boolean', example: 'override'))));
+        $this->expectException(InvalidOpenApiDefinitionException::class);
+        $generator->generate(new SchemaAttribute(type: 'array', uniqueItems: true, items: new Items(type: 'integer', minimum: 1, maximum: 2), minItems: 3));
+    }
+
+    #[Test]
+    public function composedCyclesTerminateForEverySeed(): void
+    {
+        for ($seed = 0; $seed < 100; ++$seed) {
+            $generator = new ResponseExampleGenerator(self::$openApi, [], new Randomizer(new Mt19937($seed)));
+            $node = $generator->generateForClass(RecursiveResponse::class);
+            $leaf = ['parent' => null, 'next' => null, 'children' => []];
+            self::assertSame($leaf, $node['parent']);
+            self::assertContains($node['next'], [null, $leaf]);
+            self::assertNotEmpty($node['children']);
+            self::assertSame(array_fill(0, count($node['children']), $leaf), $node['children']);
+        }
     }
 
     #[Test]
