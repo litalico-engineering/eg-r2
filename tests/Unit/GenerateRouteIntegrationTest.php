@@ -9,12 +9,24 @@ use Litalico\EgR2\Services\NameSpaceFindService;
 use Mockery;
 use OpenApi\Attributes\Query;
 use PHPUnit\Framework\Attributes\Test;
+use Tests\Fixtures\Routes\ItemController;
 use Tests\Fixtures\Routes\QueryController;
 use Tests\Fixtures\Routes\VerbController;
 use Tests\TestCase;
 
 class GenerateRouteIntegrationTest extends TestCase
 {
+    #[Test]
+    public function only_trailing_optional_arguments_can_be_omitted(): void
+    {
+        $this->loadRoutes([ItemController::class]);
+        $this->get('/items/s1/i1/red')->assertContent('s1:i1:red');
+        $this->get('/items/s1/i1')->assertContent('s1:i1:');
+        $this->get('/items/s1')->assertContent('s1::');
+        $this->get('/items')->assertNotFound();
+        self::assertSame('archive/{year}/summary', app('router')->getRoutes()->match(Request::create('/archive/2026/summary'))->uri());
+    }
+
     #[Test]
     public function explicit_head_wins_in_either_order_and_trace_loads(): void
     {

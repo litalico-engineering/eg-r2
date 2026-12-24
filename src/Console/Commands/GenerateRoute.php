@@ -16,6 +16,7 @@ use OpenApi\Generator;
 use ReflectionAttribute;
 use ReflectionClass;
 use ReflectionException;
+use ReflectionMethod;
 use RuntimeException;
 use function array_fill;
 use function array_filter;
@@ -149,7 +150,7 @@ class GenerateRoute extends Command
                     $action = $method->getName();
                     $middlewares = $this->resolveOperationMiddlewares($operation, $operation->path, $action);
                     $batch = $operation->method === 'head' ? 1 : 0;
-                    $batches[$batch][$controller][] = $this->convertOperation($operation, $action, $middlewares);
+                    $batches[$batch][$controller][] = $this->convertOperation($operation, $method, $middlewares);
                 }
             }
         }
@@ -180,21 +181,27 @@ class GenerateRoute extends Command
 
     /**
      * @param Operation $operation
-     * @param string $action
+     * @param ReflectionMethod $method
      * @param list<string> $middlewares
      * @return Literal
      */
-    private function convertOperation(Operation $operation, string $action, array $middlewares = []): Literal
+    private function convertOperation(Operation $operation, ReflectionMethod $method, array $middlewares = []): Literal
     {
+        $action = $method->getName();
         $path = $operation->path;
-        // Converts to Laravel path parameter format if `OptionalPathParameter` is specified in the 'x' attribute
-
-        $x = $operation->x === Generator::UNDEFINED ? [] : $operation->x; // @phpstan-ignore-line
-        foreach ($x as $key => $value) {
-            if ($key === 'OptionalPathParameter' && $value === true) {
-                // Change path parameters arbitrarily
-                $path = str_replace('}', '\?}', $path);
+        if (($operation->x['OptionalPathParameter'] ?? false) === true) {
+            $optional = [];
+            foreach ($method->getParameters() as $parameter) {
+                if (!$parameter->isOptional()) {
+                    continue;
+                }
+                $optional['{' . $parameter->getName() . '}'] = '{' . $parameter->getName() . '\?}';
             }
+            $segments = explode('/', $path);
+            for ($i = count($segments) - 1; $i >= 0 && array_key_exists($segments[$i], $optional); --$i) {
+                $segments[$i] = $optional[$segments[$i]];
+            }
+            $path = implode('/', $segments);
         }
 
         // Determine the route name from operationId or fallback to action
