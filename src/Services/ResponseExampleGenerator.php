@@ -17,6 +17,7 @@ use Random\Randomizer;
 use stdClass;
 use UnitEnum;
 use function abs;
+use function array_diff_key;
 use function array_filter;
 use function array_is_list;
 use function array_key_exists;
@@ -192,23 +193,40 @@ final class ResponseExampleGenerator
         if ($branches === []) {
             $this->invalid($path, sprintf('%s must contain at least one schema.', $composition));
         }
-        $available = array_filter($branches, fn (Schema $branch): bool => !$this->repeatsReference($branch));
+        $available = array_filter($branches, fn (Schema $branch): bool => !$this->repeatsReference($branch, $path));
         $index = $this->randomizer->pickArrayKeys($available === [] ? $branches : $available, 1)[0];
 
         return $this->value($branches[$index], sprintf('%s.%s[%d]', $path, $composition, $index));
     }
 
-    private function repeatsReference(Schema $schema): bool
+    /** @param array<string, true> $seen */
+    private function repeatsReference(Schema $schema, ?string $path = null, array $seen = []): bool
     {
-        if (is_string($schema->ref) && in_array($schema->ref, $this->refStack, true)) {
-            return true;
+        if ($this->refStack === [] || $this->isDefined($schema->example) || $this->rule($schema) !== null || $schema->writeOnly === true) {
+            return false;
         }
-        foreach (['allOf', 'oneOf', 'anyOf'] as $key) {
+        $ref = $schema->ref;
+        if (is_string($ref) && $this->isDefined($ref)) {
+            if (in_array($ref, $this->refStack, true)) {
+                return true;
+            }
+            if ($path === null || array_key_exists($ref, $seen)) {
+                return false;
+            }
+            $seen[$ref] = true;
+
+            return $this->repeatsReference($this->target($ref, $path), $path, $seen);
+        }
+        $keys = ['allOf', 'oneOf', 'anyOf'];
+        if ($path !== null) {
+            $keys[] = 'properties';
+        }
+        foreach ($keys as $key) {
             if (!$this->isDefined($schema->{$key})) {
                 continue;
             }
             foreach ($schema->{$key} as $branch) {
-                if ($this->repeatsReference($branch)) {
+                if ($this->repeatsReference($branch, $path, $seen)) {
                     return true;
                 }
             }
@@ -520,14 +538,22 @@ final class ResponseExampleGenerator
         return $values;
     }
 
-    /** @return list<mixed>|null */
-    private function finiteDomain(Schema $items, string $path): ?array
+    /**
+     * @param array<string, true> $seen
+     * @return list<mixed>|null
+     */
+    private function finiteDomain(Schema $items, string $path, array $seen = []): ?array
     {
         if ($this->isDefined($items->example)) {
             return [$items->example];
         }
-        if ($this->rule($items) !== null) {
-            return null;
+        $rule = $this->rule($items);
+        if ($rule !== null) {
+            $custom = $this->rules[$rule];
+
+            $dynamic = is_string($custom) ? class_exists($custom) : is_callable($custom);
+
+            return $dynamic ? null : [$custom];
         }
         if ($this->isDefined($items->enum)) {
             $values = [];
@@ -540,10 +566,67 @@ final class ResponseExampleGenerator
         if ($this->isDefined($items->default)) {
             return [$items->default];
         }
-        if ($this->isDefined($items->ref) || $this->isDefined($items->allOf) || $this->isDefined($items->oneOf) || $this->isDefined($items->anyOf)) {
-            return null;
+        $ref = $items->ref;
+        if (is_string($ref) && $this->isDefined($ref)) {
+            if (array_key_exists($ref, $seen) || in_array($ref, $this->refStack, true)) {
+                return null;
+            }
+            $seen[$ref] = true;
+
+            return $this->finiteDomain($this->target($ref, $path), $path, $seen);
         }
+        if ($this->isDefined($items->allOf)) {
+            $scalar = $this->scalarSchema($items, $path);
+
+            return $scalar === null ? null : $this->finiteDomain($scalar, $path, $seen);
+        }
+        foreach (['oneOf', 'anyOf'] as $key) {
+            if (!$this->isDefined($items->{$key}) || $this->isDefined($items->properties)) {
+                continue;
+            }
+
+            return $this->alternativeDomain($items, $key, $path, $seen);
+        }
+
+        return $this->scalarDomain($items, $path);
+    }
+
+    /**
+     * @param 'oneOf'|'anyOf' $key
+     * @param array<string, true> $seen
+     * @return list<mixed>|null
+     */
+    private function alternativeDomain(Schema $items, string $key, string $path, array $seen): ?array
+    {
+        $values = [];
+        $duplicates = [];
+        foreach ($items->{$key} as $branch) {
+            $domain = $this->finiteDomain($branch, $path, $seen);
+            if ($domain === null) {
+                return null;
+            }
+            foreach ($domain as $value) {
+                $id = serialize($value);
+                if ($key === 'oneOf' && array_key_exists($id, $values)) {
+                    $duplicates[$id] = true;
+                }
+                $values[$id] = $value;
+                if (count($values) > self::MAX_EXAMPLE_ITEMS) {
+                    return null;
+                }
+            }
+        }
+
+        return array_values(array_diff_key($values, $duplicates));
+    }
+
+    /** @return list<mixed>|null */
+    private function scalarDomain(Schema $items, string $path): ?array
+    {
         $type = $this->resolveType($items);
+        if ($type === 'null') {
+            return [null];
+        }
         if ($type === 'boolean') {
             return [false, true];
         }
