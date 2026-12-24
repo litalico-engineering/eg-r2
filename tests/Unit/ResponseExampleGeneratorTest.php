@@ -121,6 +121,18 @@ class ResponseExampleGeneratorTest extends TestCase
     }
 
     #[Test]
+    public function formattedStringsAlsoMatchTheirPattern(): void
+    {
+        $generator = new ResponseExampleGenerator(self::$openApi, [], new Randomizer(new Mt19937(42)));
+        $email = $generator->generate(new SchemaAttribute(type: 'string', format: 'email', pattern: '^[a-z]{3}@b\.co$'));
+        self::assertMatchesRegularExpression('/^[a-z]{3}@b\.co$/', $email);
+        self::assertNotFalse(filter_var($email, FILTER_VALIDATE_EMAIL));
+        $broad = $generator->generate(new SchemaAttribute(type: 'string', format: 'email', pattern: '^.+$'));
+        self::assertNotFalse(filter_var($broad, FILTER_VALIDATE_EMAIL));
+        self::assertSame('fixed', $generator->generate(new SchemaAttribute(type: 'string', format: 'email', pattern: '^[a-z]{3}$', example: 'fixed')));
+    }
+
+    #[Test]
     public function refsCompositionAndCyclesResolveAgainstTheScannedDocument(): void
     {
         $example = (new ResponseExampleGenerator(self::$openApi, []))->generateForClass(FacilityResponse::class);
@@ -265,6 +277,15 @@ class ResponseExampleGeneratorTest extends TestCase
             new SchemaAttribute(properties: [new Property(property: 'a', example: 1)]),
             new SchemaAttribute(required: ['a']),
         ]), '{"a":1}'];
+        yield 'numeric key' => [new SchemaAttribute(properties: [new Property(property: '0', example: 'zero')]), '{"0":"zero"}'];
+        yield 'numeric allOf' => [new SchemaAttribute(allOf: [
+            new SchemaAttribute(properties: [new Property(property: '0', example: 'zero')]),
+            new SchemaAttribute(properties: [new Property(property: '1', example: 'one')]),
+        ]), '{"0":"zero","1":"one"}'];
+        yield 'referenced writeOnly' => [new SchemaAttribute(properties: [
+            new Property(property: 'ref', ref: '#/components/schemas/Secret'),
+            new Property(property: 'visible', example: true),
+        ]), '{"visible":true}'];
         yield 'bare object' => [new SchemaAttribute(type: 'object'), '{}'];
         yield 'additionalProperties map' => [new SchemaAttribute(type: 'object', additionalProperties: new AdditionalProperties(type: 'string')), '{}'];
         yield 'only writeOnly properties' => [new SchemaAttribute(properties: [new Property(property: 'secret', type: 'string', writeOnly: true)]), '{}'];
@@ -421,6 +442,14 @@ class ResponseExampleGeneratorTest extends TestCase
             static fn (): mixed => (new ResponseExampleGenerator(self::$openApi, ['type:string' => ResponseExampleNotInvokable::class]))->generate(new SchemaAttribute(type: 'string')),
             '$: Rule class "Tests\Unit\ResponseExampleNotInvokable" is not invokable.',
         ];
+        yield 'impossible email pattern' => [
+            static fn (ResponseExampleGenerator $generator): mixed => $generator->generate(new SchemaAttribute(type: 'string', format: 'email', pattern: '^[a-z]{3}$')),
+            '$: String constraints cannot be satisfied for format "email".',
+        ];
+        yield 'invalid calendar date' => [
+            static fn (ResponseExampleGenerator $generator): mixed => $generator->generate(new SchemaAttribute(type: 'string', format: 'date', pattern: '^2025-02-30$')),
+            '$: String constraints cannot be satisfied for format "date".',
+        ];
         yield 'email too short for the domain' => [
             static fn (ResponseExampleGenerator $generator): mixed => $generator->generate(new SchemaAttribute(type: 'string', format: 'email', maxLength: 3)),
             '$: String constraints cannot be satisfied for format "email".',
@@ -448,6 +477,7 @@ class ResponseExampleGeneratorTest extends TestCase
         yield 'pattern with a group' => [$string('^(ab)+$'), '$: Pattern "^(ab)+$" uses unsupported syntax.'];
         yield 'pattern with a negated class' => [$string('^[^a]$'), '$: Negated character classes are not supported for example generation.'];
         yield 'non-ASCII pattern' => [$string('^[ぁ-ん]+$'), '$: Pattern "^[ぁ-ん]+$" uses unsupported syntax: only ASCII patterns are supported.'];
+        yield 'oversized pattern' => [$string('^a{999999999}$'), '$: Pattern "^a{999999999}$" cannot satisfy maxLength.'];
         yield 'pattern shorter than minLength' => [$string('^[a-z]{2}$', 3), '$: Pattern "^[a-z]{2}$" cannot satisfy minLength.'];
         yield 'pattern longer than maxLength' => [$string('^[a-z]{3}$', null, 2), '$: Pattern "^[a-z]{3}$" cannot satisfy maxLength.'];
     }

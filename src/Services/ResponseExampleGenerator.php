@@ -22,8 +22,10 @@ use function array_filter;
 use function array_is_list;
 use function array_key_exists;
 use function array_pop;
+use function array_replace;
 use function array_slice;
 use function array_values;
+use function basename;
 use function bin2hex;
 use function ceil;
 use function chr;
@@ -64,6 +66,7 @@ use function substr;
  */
 final class ResponseExampleGenerator
 {
+    private const MAX_EXAMPLE_LENGTH = 65_536;
     private const MAX_EXAMPLE_ITEMS = 10_000;
     private const DEFAULT_ITEMS_SPAN = 2;
     private const DEFAULT_LENGTH_SPAN = 8;
@@ -175,7 +178,7 @@ final class ResponseExampleGenerator
 
         return match ($type) {
             '' => new stdClass(),
-            'object' => $this->properties($schema, $path) ?: new stdClass(),
+            'object' => $this->objectValue($this->properties($schema, $path)),
             'array' => $this->arrayValue($schema, $path),
             'string' => $this->stringValue($schema, $path),
             'integer', 'number' => $this->number($schema, $path),
@@ -196,7 +199,65 @@ final class ResponseExampleGenerator
         $available = array_filter($branches, fn (Schema $branch): bool => !$this->repeatsReference($branch, $path));
         $index = $this->randomizer->pickArrayKeys($available === [] ? $branches : $available, 1)[0];
 
-        return $this->value($branches[$index], sprintf('%s.%s[%d]', $path, $composition, $index));
+        $branch = $branches[$index];
+        $value = $this->value($branch, sprintf('%s.%s[%d]', $path, $composition, $index));
+        if ($value === null || (!$this->isDefined($schema->properties) && !$this->isDefined($schema->discriminator))) {
+            return $value;
+        }
+        if (!$value instanceof stdClass && (!is_array($value) || array_is_list($value))) {
+            $this->invalid($path, sprintf('%s branch must generate an object.', $composition));
+        }
+
+        $fields = $this->properties($schema, $path, (array) $value);
+        if ($this->isDefined($schema->discriminator) && $this->isDefined($branch->ref)) {
+            $this->applyDiscriminator($schema, $branch, $fields, $path);
+        }
+
+        return $this->objectValue($fields);
+    }
+
+    /** @param array<mixed> $fields */
+    private function applyDiscriminator(Schema $schema, Schema $branch, array &$fields, string $path): void
+    {
+        $name = $schema->discriminator->propertyName;
+        $ref = $branch->ref;
+        if (!$this->isDefined($name) || !$this->isDefined($ref) || !is_string($ref)) {
+            $this->invalid($path, 'Discriminator requires a property name and a referenced branch.');
+        }
+        $target = $this->target($ref, $path);
+        $tag = basename($ref);
+        $mapping = $schema->discriminator->mapping;
+        if ($this->isDefined($mapping)) {
+            foreach ($mapping as $key => $destination) {
+                if ($destination !== $ref && $destination !== $tag) {
+                    continue;
+                }
+                $tag = (string) $key;
+
+                break;
+            }
+        }
+
+        foreach ([$schema, $target] as $source) {
+            if (!$this->isDefined($source->properties)) {
+                continue;
+            }
+            foreach ($source->properties as $property) {
+                if ($property->property !== $name) {
+                    continue;
+                }
+                if ($this->writeOnly($property, $path)) {
+                    $this->invalid($path, 'Discriminator cannot be writeOnly.');
+                }
+                if ($this->isDefined($property->example) || $this->rule($property) !== null || $this->isDefined($property->default)) {
+                    return;
+                }
+                if ($this->isDefined($property->enum) && !in_array($tag, $this->enumValues($property->enum, $path), true)) {
+                    $this->invalid($path, 'Discriminator does not match the property enum.');
+                }
+            }
+        }
+        $fields[$name] = $tag;
     }
 
     /** @param array<string, true> $seen */
@@ -366,16 +427,13 @@ final class ResponseExampleGenerator
         $merged = [];
         foreach (array_values($schema->allOf) as $index => $branch) {
             $value = $this->value($branch, sprintf('%s.allOf[%d]', $path, $index));
-            if ($value instanceof stdClass) {
-                continue;
-            }
-            if (!is_array($value) || array_is_list($value)) {
+            if (!$value instanceof stdClass && (!is_array($value) || array_is_list($value))) {
                 $this->invalid($path, 'allOf branches must generate objects.');
             }
-            $merged = [...$merged, ...$value];
+            $merged = array_replace($merged, (array) $value);
         }
 
-        return [...$merged, ...$this->properties($schema, $path)] ?: new stdClass();
+        return $this->objectValue(array_replace($merged, $this->properties($schema, $path)));
     }
 
     /**
@@ -421,20 +479,63 @@ final class ResponseExampleGenerator
     }
 
     /**
-     * @return array<string, mixed>
+     * @param array<mixed> $properties
+     * @return array<mixed>|stdClass
      */
-    private function properties(Schema $schema, string $path): array
+    private function objectValue(array $properties): array|stdClass
     {
-        if (!$this->isDefined($schema->properties)) {
-            return [];
+        return array_is_list($properties) ? (object) $properties : $properties;
+    }
+
+    /** @param array<string, true> $seen */
+    private function writeOnly(Schema $property, string $path, array $seen = []): bool
+    {
+        if ($property->writeOnly === true) {
+            return true;
+        }
+        if ($this->isDefined($property->allOf)) {
+            foreach ($property->allOf as $branch) {
+                if ($this->writeOnly($branch, $path, $seen)) {
+                    return true;
+                }
+            }
+        }
+        $ref = $property->ref;
+        if (!$this->isDefined($ref) || !is_string($ref) || array_key_exists($ref, $seen)) {
+            return false;
+        }
+        $seen[$ref] = true;
+
+        try {
+            $target = $this->target($ref, $path);
+        } catch (InvalidOpenApiDefinitionException) {
+            // value() reports unresolved references unless an explicit override supplies the value.
+            return false;
         }
 
-        $example = [];
+        return $this->writeOnly($target, $path, $seen);
+    }
+
+    /**
+     * @param array<mixed> $example
+     * @return array<mixed>
+     */
+    private function properties(Schema $schema, string $path, array $example = []): array
+    {
+        if (!$this->isDefined($schema->properties)) {
+            return $example;
+        }
+
         foreach ($schema->properties as $property) {
             if (!$this->isDefined($property->property) || $property->property === '') {
                 $this->invalid($path, 'Object properties must define a property name.');
             }
-            if ($this->isDefined($property->writeOnly) && $property->writeOnly === true) {
+            if ($this->writeOnly($property, $path . '.' . $property->property)) {
+                unset($example[$property->property]);
+
+                continue;
+            }
+            if (array_key_exists($property->property, $example) && !$this->isDefined($property->example)) {
                 continue;
             }
             $example[$property->property] = $this->value($property, $path . '.' . $property->property);
@@ -739,7 +840,8 @@ final class ResponseExampleGenerator
         return $next;
     }
 
-    private function stringValue(Schema $schema, string $path): string
+    /** @return array{int, int|null} */
+    private function stringBounds(Schema $schema, string $path): array
     {
         $minimum = $this->isDefined($schema->minLength) ? max(0, (int) $schema->minLength) : 0;
         $maximum = $this->isDefined($schema->maxLength) ? max(0, (int) $schema->maxLength) : null;
@@ -747,38 +849,65 @@ final class ResponseExampleGenerator
             $this->invalid($path, 'String minLength is greater than maxLength.');
         }
 
-        if ($this->isDefined($schema->pattern)) {
-            return $this->patternString((string) $schema->pattern, $minimum, $maximum, $path);
+        if ($minimum > self::MAX_EXAMPLE_LENGTH) {
+            $this->invalid($path, 'String minimum exceeds the example size limit.');
+        }
+        if ($maximum !== null) {
+            $maximum = min(self::MAX_EXAMPLE_LENGTH, $maximum);
         }
 
+        return [$minimum, $maximum];
+    }
+
+    private function stringValue(Schema $schema, string $path): string
+    {
+        list($minimum, $maximum) = $this->stringBounds($schema, $path);
         $format = $this->isDefined($schema->format) ? $schema->format : null;
+        $pattern = $this->isDefined($schema->pattern) ? $schema->pattern : null;
+        if ($pattern !== null) {
+            $candidate = $this->patternString($pattern, $minimum, $maximum, $path);
+            if ($this->validFormat($candidate, $format)) {
+                return $candidate;
+            }
+        }
+
         $value = match ($format) {
             'date' => $this->randomDate()->format('Y-m-d'),
             'date-time' => $this->randomDate()->format('Y-m-d\TH:i:s\Z'),
             'email' => $this->randomEmail($minimum, $maximum),
             'uuid' => $this->randomUuid(),
-            default => $this->randomString($minimum, $maximum ?? ($minimum + self::DEFAULT_LENGTH_SPAN)),
+            default => $this->randomString($minimum, $maximum ?? min(self::MAX_EXAMPLE_LENGTH, $minimum + self::DEFAULT_LENGTH_SPAN)),
         };
 
-        if (strlen($value) < $minimum) {
-            $value .= $this->randomString($minimum - strlen($value), $minimum - strlen($value));
-        }
-        if ($maximum !== null && strlen($value) > $maximum) {
-            $value = substr($value, 0, $maximum);
-        }
-
-        $validFormat = match ($format) {
-            'date' => preg_match('/^\d{4}-\d{2}-\d{2}$/', $value) === 1,
-            'date-time' => preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/', $value) === 1,
-            'email' => filter_var($value, FILTER_VALIDATE_EMAIL) !== false,
-            'uuid' => preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', $value) === 1,
-            default => true,
-        };
-        if (!$validFormat) {
+        if (strlen($value) < $minimum || ($maximum !== null && strlen($value) > $maximum)
+            || !$this->validFormat($value, $format) || ($pattern !== null && !$this->matchesPattern($value, $pattern))) {
             $this->invalid($path, sprintf('String constraints cannot be satisfied for format "%s".', $format));
         }
 
         return $value;
+    }
+
+    private function matchesPattern(string $value, string $pattern): bool
+    {
+        return preg_match('~' . str_replace('~', '\\~', $pattern) . '~u', $value) === 1;
+    }
+
+    private function validFormat(string $value, ?string $format): bool
+    {
+        return match ($format) {
+            'date' => $this->validDate($value, 'Y-m-d'),
+            'date-time' => $this->validDate($value, 'Y-m-d\TH:i:s\Z'),
+            'email' => filter_var($value, FILTER_VALIDATE_EMAIL) !== false,
+            'uuid' => preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', $value) === 1,
+            default => true,
+        };
+    }
+
+    private function validDate(string $value, string $format): bool
+    {
+        $date = DateTimeImmutable::createFromFormat('!' . $format, $value);
+
+        return $date !== false && $date->format($format) === $value;
     }
 
     private function randomEmail(int $minimum, ?int $maximum): string
@@ -790,7 +919,10 @@ final class ResponseExampleGenerator
             default => '@b.c',
         };
 
-        return $this->randomString(max(1, $minimum - strlen($domain)), min(64, $maximum - strlen($domain))) . $domain;
+        $low = max(1, $minimum - strlen($domain));
+        $high = min(64, $maximum - strlen($domain));
+
+        return $this->bytesFromString('abcdefghijklmnopqrstuvwxyz', $this->randomizer->getInt($low, max($low, $high))) . $domain;
     }
 
     private function randomString(int $minimum, int $maximum): string
@@ -876,7 +1008,7 @@ final class ResponseExampleGenerator
         if ($consumed !== $body) {
             $this->invalid($path, sprintf('Pattern "%s" uses unsupported syntax.', $pattern));
         }
-        if ($maximum !== null && $length > $maximum) {
+        if ($length > ($maximum ?? self::MAX_EXAMPLE_LENGTH)) {
             $this->invalid($path, sprintf('Pattern "%s" cannot satisfy maxLength.', $pattern));
         }
 
@@ -896,7 +1028,7 @@ final class ResponseExampleGenerator
         if ($upper < $minimum) {
             $this->invalid($path, sprintf('Pattern "%s" cannot satisfy minLength.', $pattern));
         }
-        $padding = $this->randomizer->getInt(max($minimum, $length), $upper) - $length;
+        $padding = $this->randomizer->getInt(max($minimum, $length), min($upper, self::MAX_EXAMPLE_LENGTH)) - $length;
         for ($index = count($segments) - 1; $index >= 0 && $padding > 0; --$index) {
             $available = $segments[$index]['maximum'] === null
                 ? $padding
@@ -911,8 +1043,7 @@ final class ResponseExampleGenerator
             $value .= $this->bytesFromString($segment['characters'], $segment['count']);
         }
 
-        $delimiterSafePattern = str_replace('~', '\\~', $pattern);
-        if (preg_match('~' . $delimiterSafePattern . '~u', $value) !== 1) {
+        if (!$this->matchesPattern($value, $pattern)) {
             $this->invalid($path, sprintf('Pattern "%s" cannot be converted to a matching example.', $pattern));
         }
 

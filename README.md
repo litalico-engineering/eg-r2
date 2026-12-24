@@ -394,11 +394,12 @@ When a class declares multiple schemas, pass the component name as the second ar
 
 For each schema the value is resolved in this order: `example`, a matching custom rule, a random `enum` value, `default`, then a random value for its type.
 Random values honor `minimum`, `maximum`, exclusive bounds, and `multipleOf`, `minLength`, `maxLength`, and supported `pattern` syntax (ASCII only), and `minItems`, `maxItems`, and `uniqueItems`.
-`date`, `date-time`, `email`, and `uuid` formats produce valid values.
-Properties marked `writeOnly` are omitted; an object without generated properties is an empty object (`{}`), not an empty array.
+`date`, `date-time`, `email`, and `uuid` formats produce valid values. With a pattern, the generator tries a pattern candidate and a format candidate, then throws if neither satisfies both. Generated strings are capped at 65,536 characters.
+Properties marked `writeOnly` directly, through a reference or through `allOf` are omitted. An object without generated properties is an empty object (`{}`).
 
 An unconstrained schema yields `{}` and an array without `items` defaults to `[]`. Generated arrays are limited to 10,000 items.
-`allOf` merges object properties or combines compatible scalar constraints; `oneOf` and `anyOf` pick one branch at random.
+`allOf` merges object properties or combines compatible scalar constraints. `oneOf` and `anyOf` pick a branch at random and add missing sibling properties. An explicit sibling example overrides the branch value.
+For referenced alternatives the discriminator uses the mapping key or the component name. Inline alternatives keep their own tag and a null alternative stays null.
 A recursive `$ref` produces `null` when the referencing schema is nullable, or an empty array when it is the item schema of an array without `minItems`; otherwise it is reported as invalid.
 
 Pass a seeded `Random\Randomizer` to make output reproducible, for example in tests:
