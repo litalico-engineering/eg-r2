@@ -8,11 +8,13 @@ use BackedEnum;
 use Illuminate\Contracts\Validation\InvokableRule;
 use Illuminate\Contracts\Validation\Rule as LegacyRule;
 use Illuminate\Contracts\Validation\ValidationRule;
+use Illuminate\Validation\ConditionalRules;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Enum;
 use Illuminate\Validation\Rules\In;
 use Litalico\EgR2\Exceptions\InvalidOpenApiDefinitionException;
 use Litalico\EgR2\Rules\Integer;
+use Litalico\EgR2\Rules\TextBoolean;
 use Litalico\EgR2\Services\FieldNameResolver;
 use Litalico\EgR2\Services\SchemaTypeResolver;
 use OpenApi\Annotations\Schema as AnnotationSchema;
@@ -44,7 +46,7 @@ trait RequestRuleGeneratorTrait
 {
     /**
      * Returns Laravel validation rules converted from OpenApiAttributes.
-     * @return array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
+     * @return array<string, list<ConditionalRules|ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
      * @throws ReflectionException
      */
     public function rules(): array
@@ -54,7 +56,7 @@ trait RequestRuleGeneratorTrait
 
     /**
      * Converts OpenApiAttributes to Laravel Validation Rules and returns them as an array.
-     * @return array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
+     * @return array<string, list<ConditionalRules|ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
      * @throws ReflectionException
      */
     private function convertRules(): array
@@ -121,7 +123,7 @@ trait RequestRuleGeneratorTrait
     /**
      * @param array<string> $parentNames
      * @param array<string> $requires
-     * @return array{array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>, list<AnnotationSchema>}
+     * @return array{array<string, list<ConditionalRules|ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>, list<AnnotationSchema>}
      */
     private function collectPropertyRules(
         ReflectionProperty $phpProperty,
@@ -179,9 +181,9 @@ trait RequestRuleGeneratorTrait
     }
 
     /**
-     * @param array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>> $rules
-     * @param array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>> $newRules
-     * @return array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
+     * @param array<string, list<ConditionalRules|ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>> $rules
+     * @param array<string, list<ConditionalRules|ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>> $newRules
+     * @return array<string, list<ConditionalRules|ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
      */
     private function mergeRules(array $rules, array $newRules): array
     {
@@ -281,7 +283,7 @@ trait RequestRuleGeneratorTrait
      * @param AnnotationSchema $schema The schema to analyze.
      * @param array<string> $parentNames An array of parent names used for nested schemas.
      * @param array<string> $requires An array of required fields in the schema.
-     * @return array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>> The generated Laravel validation rules.
+     * @return array<string, list<ConditionalRules|ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>> The generated Laravel validation rules.
      */
     private function parseSchema(AnnotationSchema $schema, array $parentNames = [], array $requires = []): array
     {
@@ -303,7 +305,7 @@ trait RequestRuleGeneratorTrait
                 /** @phpstan-ignore-next-line To determine the default value Generator::UNDEFINED */
             } else {
                 $ruleName = implode('.', $parentNames + [$this->getPropertyName($schema)]);
-                $result[$ruleName] = array_values($this->convertRule($schema->items))[0];
+                $result[$ruleName] = array_values($this->convertRule($schema->items, $parentNames))[0];
             }
         } elseif (SchemaTypeResolver::is($schema, 'object')) {
             $propertyName = $this->getPropertyName($schema);
@@ -362,7 +364,7 @@ trait RequestRuleGeneratorTrait
      * @param AnnotationSchema $schema The OpenApiSchema to convert into Laravel validation rules.
      * @param array<string> $names An array of parent names used for nested schemas.
      * @param bool $required Indicates whether the schema is required or not.
-     * @return array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|string>> The generated Laravel validation rules.
+     * @return array<string, list<ConditionalRules|ValidationRule|LegacyRule|InvokableRule|Enum|In|string>> The generated Laravel validation rules.
      */
     protected function convertRule(AnnotationSchema $schema, array $names = [], bool $required = false): array
     {
@@ -392,17 +394,18 @@ trait RequestRuleGeneratorTrait
 
         // Specify the type of the schema
         if (($schema->x['mimes'] ?? null) === null && in_array($type, ['string', 'number', 'integer', 'boolean', 'array', 'object'], true)) {
-            if ($type === 'number') {
-                $rules[] = 'numeric';
-            } elseif ($type === 'object') {
-                $rules[] = 'array';
-            } elseif ($type === 'integer') {
-
+            $root = explode('.', $names[0] ?? $this->getPropertyName($schema), 2)[0];
+            $json = $this->isJson() && ($this->json()->has($root) ||
+                (!$this->query->has($root) && !is_string($this->route($root))));
+            if ($type === 'integer' && $json) {
                 $rules[] = new Integer();
-                $rules[] = 'integer';
-            } else {
-                $rules[] = $type;
             }
+            $rules[] = match ($type) {
+                'number' => 'numeric',
+                'object' => 'array',
+                'boolean' => $json ? 'boolean' : TextBoolean::forField(implode('.', [...$names, $this->getPropertyName($schema)])),
+                default => $type,
+            };
         }
 
         // Apply specific Laravel validation rules based on the schema properties
