@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Litalico\EgR2\Http\Requests;
 
 use BackedEnum;
+use Illuminate\Contracts\Validation\InvokableRule;
+use Illuminate\Contracts\Validation\Rule as LegacyRule;
 use Illuminate\Contracts\Validation\ValidationRule;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\Rules\Enum;
@@ -18,6 +20,7 @@ use OpenApi\Attributes\Parameter;
 use OpenApi\Attributes\Property;
 use OpenApi\Attributes\Schema;
 use OpenApi\Generator;
+use ReflectionAttribute;
 use ReflectionClass;
 use ReflectionException;
 use ReflectionNamedType;
@@ -41,7 +44,7 @@ trait RequestRuleGeneratorTrait
 {
     /**
      * Returns Laravel validation rules converted from OpenApiAttributes.
-     * @return array<string, list<ValidationRule|Enum|In|int|string>>
+     * @return array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
      * @throws ReflectionException
      */
     public function rules(): array
@@ -51,7 +54,7 @@ trait RequestRuleGeneratorTrait
 
     /**
      * Converts OpenApiAttributes to Laravel Validation Rules and returns them as an array.
-     * @return array<string, list<ValidationRule|Enum|In|int|string>>
+     * @return array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
      * @throws ReflectionException
      */
     private function convertRules(): array
@@ -118,7 +121,7 @@ trait RequestRuleGeneratorTrait
     /**
      * @param array<string> $parentNames
      * @param array<string> $requires
-     * @return array{array<string, list<ValidationRule|Enum|In|int|string>>, list<AnnotationSchema>}
+     * @return array{array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>, list<AnnotationSchema>}
      */
     private function collectPropertyRules(
         ReflectionProperty $phpProperty,
@@ -176,9 +179,9 @@ trait RequestRuleGeneratorTrait
     }
 
     /**
-     * @param array<string, list<ValidationRule|Enum|In|int|string>> $rules
-     * @param array<string, list<ValidationRule|Enum|In|int|string>> $newRules
-     * @return array<string, list<ValidationRule|Enum|In|int|string>>
+     * @param array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>> $rules
+     * @param array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>> $newRules
+     * @return array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
      */
     private function mergeRules(array $rules, array $newRules): array
     {
@@ -193,7 +196,7 @@ trait RequestRuleGeneratorTrait
 
     /**
      * Parses the required fields from the given reflection class's Schema.
-     * This method recursively checks the traits of the given class and its own attributes.
+     * This method recursively checks parent classes and traits.
      * It returns an array of required fields.
      * @template T of ReflectionClass
      * @param ReflectionClass $refClass The reflection class to parse the required fields from.
@@ -201,7 +204,8 @@ trait RequestRuleGeneratorTrait
      */
     private function parseSchemaRequired(ReflectionClass $refClass): array
     {
-        $requires = [];
+        $parent = $refClass->getParentClass();
+        $requires = $parent === false ? [] : $this->parseSchemaRequired($parent);
 
         // Obtain the trait attributes. This is necessary because class attributes cannot refer to inherited class attributes.
         $traits = $refClass->getTraits();
@@ -213,9 +217,9 @@ trait RequestRuleGeneratorTrait
         }
 
         // Process the attributes of the reflection class itself.
-        foreach ($refClass->getAttributes() as $attribute) {
+        foreach ($refClass->getAttributes(Schema::class, ReflectionAttribute::IS_INSTANCEOF) as $attribute) {
             $obj = $attribute->newInstance();
-            if ($obj instanceof Schema && $obj->required !== Generator::UNDEFINED) {
+            if ($obj->required !== Generator::UNDEFINED) {
                 /** @phpstan-ignore-line */
                 $requires = [
                     ...$requires,
@@ -224,7 +228,7 @@ trait RequestRuleGeneratorTrait
             }
         }
 
-        return $requires;
+        return array_values(array_unique($requires));
     }
 
     /**
@@ -277,7 +281,7 @@ trait RequestRuleGeneratorTrait
      * @param AnnotationSchema $schema The schema to analyze.
      * @param array<string> $parentNames An array of parent names used for nested schemas.
      * @param array<string> $requires An array of required fields in the schema.
-     * @return array<string, list<ValidationRule|Enum|In|int|string>> The generated Laravel validation rules.
+     * @return array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>> The generated Laravel validation rules.
      */
     private function parseSchema(AnnotationSchema $schema, array $parentNames = [], array $requires = []): array
     {
@@ -358,7 +362,7 @@ trait RequestRuleGeneratorTrait
      * @param AnnotationSchema $schema The OpenApiSchema to convert into Laravel validation rules.
      * @param array<string> $names An array of parent names used for nested schemas.
      * @param bool $required Indicates whether the schema is required or not.
-     * @return array<string, list<ValidationRule|Enum|In|string>> The generated Laravel validation rules.
+     * @return array<string, list<ValidationRule|LegacyRule|InvokableRule|Enum|In|string>> The generated Laravel validation rules.
      */
     protected function convertRule(AnnotationSchema $schema, array $names = [], bool $required = false): array
     {
@@ -429,15 +433,7 @@ trait RequestRuleGeneratorTrait
                         default => [$rule],
                     };
                     foreach ($validationRules as $validationRule) {
-                        // For ValidationRule class, instantiate and use it
-                        if (class_exists($validationRule)) {
-                            $validationRuleClass = new $validationRule();
-                            if ($validationRuleClass instanceof ValidationRule) {
-                                $rules[] = $validationRuleClass;
-                            }
-                        } else {
-                            $rules[] = $validationRule;
-                        }
+                        $rules[] = ValidationRuleResolver::resolve($validationRule);
                     }
                 }
             }
