@@ -10,7 +10,6 @@ use Illuminate\Validation\Rules\Enum;
 use Litalico\EgR2\Exceptions\InvalidOpenApiDefinitionException;
 use Litalico\EgR2\Http\Requests\RequestRuleGeneratorTrait;
 use Litalico\EgR2\Rules\Integer;
-use Litalico\EgR2\Rules\TextBoolean;
 use Litalico\EgR2\Services\FieldNameResolver;
 use OpenApi\Annotations\Schema;
 use OpenApi\Attributes\Items;
@@ -309,6 +308,24 @@ class RequestRuleGeneratorTraitTest extends TestCase
         self::assertEquals($expected, $actual);
     }
 
+    #[Test]
+    public function booleanRulesAcceptTextAndPreserveNumericDependentValidation(): void
+    {
+        $request = new FullAccessWrapper(new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+        });
+
+        $rules = $request->convertRule(new Property('key', type: 'boolean'));
+        $rules['reason'] = ['required_if:key,true'];
+
+        self::assertSame(['reason'], Validator::make(['key' => 'true'], $rules)->errors()->keys());
+        self::assertTrue(Validator::make(['key' => 'false'], $rules)->passes());
+        self::assertSame(['key'], Validator::make(['key' => 'maybe'], $rules)->errors()->keys());
+        self::assertSame(['reason'], Validator::make(['key' => '1'], $rules)->errors()->keys());
+        self::assertTrue(Validator::make(['key' => '0'], $rules)->passes());
+    }
+
     /**
      * @return array
      */
@@ -332,7 +349,6 @@ class RequestRuleGeneratorTraitTest extends TestCase
             'validation-array|only non-class' => [new Property('key', nullable: true, x: ['validation' => ['distinct']]), ['key' => ['nullable', 'distinct']]],
             'validation-array|only class' => [new Property('key', nullable: true, x: ['validation' => [Integer::class]]), ['key' => ['nullable', new Integer()]]],
             'validation-array|non-class and class' => [new Property('key', nullable: true, x: ['validation' => ['distinct', Integer::class]]), ['key' => ['nullable', 'distinct', new Integer()]]],
-            'boolean' => [new Property('key', type: 'boolean'), ['key' => [TextBoolean::forField('key')]]],
             'array' => [new Property('key', type: 'array'), ['key' => ['array']]],
             'object' => [new Property('key', type: 'object'), ['key' => ['array']]],
             'enum' => [new Property('key', enum: [1, 2, 3]), ['key' => [Rule::in([1, 2,3])]]],
