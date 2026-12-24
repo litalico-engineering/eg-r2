@@ -18,6 +18,26 @@ use Tests\TestCase;
 class GenerateRouteCommandTest extends TestCase
 {
     #[Test]
+    public function repeated_generation_replaces_the_previous_group_with_unprefixed_list_routes(): void
+    {
+        $path = $this->prepareRoutePath();
+        $service = Mockery::mock(NameSpaceFindService::class);
+        $service->shouldReceive('getClassesOfNameSpace')->with('Resources')->andReturn([ResourceController::class]);
+        $this->app->instance(NameSpaceFindService::class, $service);
+        config(['eg_r2.route_path' => $path, 'eg_r2.namespaces' => ['api' => 'Resources']]);
+        $this->artisan('eg-r2:generate-route')->assertSuccessful();
+        self::assertStringContainsString("Route::as('api.')", (string) file_get_contents($path));
+
+        config(['eg_r2.namespaces' => ['Resources']]);
+        $this->artisan('eg-r2:generate-route')->assertSuccessful();
+        require $path;
+        $routes = app('router')->getRoutes();
+        $routes->refreshNameLookups();
+        self::assertSame('resources/{id}', $routes->getByName('showResource')->uri());
+        self::assertNull($routes->getByName('api.showResource'));
+    }
+
+    #[Test]
     public function it_generates_middlewares_from_composite_and_mapping_order_is_preserved(): void
     {
         $routePath = $this->runCommandWithControllers(
