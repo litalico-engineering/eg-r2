@@ -88,6 +88,7 @@ class GenerateRoute extends Command
             throw new RuntimeException($message);
         }
 
+        $names = [];
         foreach ($namespaces as $group => $namespaceName) {
             if (!is_string($namespaceName)) {
                 $message = sprintf('Invalid configuration namespace. namespace: %s', var_export($namespaces, true));
@@ -103,7 +104,7 @@ class GenerateRoute extends Command
             $group = is_string($group) ? $this->normalizeRouteNameGroup($group) : '';
 
             $closure = new Closure();
-            $bodies = $this->generateRoutes($controllers);
+            $bodies = $this->generateRoutes($controllers, $group, $names);
             if (empty($bodies)) {
                 continue;
             }
@@ -141,28 +142,47 @@ class GenerateRoute extends Command
         return "{$group}.";
     }
 
-    /** @param list<class-string> $controllers */
-    private function generateRoutes(array $controllers): string
+    /**
+     * @param list<class-string> $controllers
+     * @param array<string, string> $names
+     */
+    private function generateRoutes(array $controllers, string $group, array &$names): string
     {
-        // The compiled matcher takes the first match, including implicit HEAD on GET.
-        $batches = [[], []];
+        $batches = [];
         foreach ($controllers as $controller) {
-            foreach ((new ReflectionClass($controller))->getMethods() as $method) {
+            $reflection = new ReflectionClass($controller);
+            if (!$reflection->isInstantiable()) {
+                continue;
+            }
+            foreach ($reflection->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+                if ($this->registeredByAncestor($reflection, $method, $controllers)) {
+                    continue;
+                }
                 foreach ($method->getAttributes(Operation::class, ReflectionAttribute::IS_INSTANCEOF) as $attribute) {
                     $operation = $attribute->newInstance();
                     $action = $method->getName();
+                    $name = Generator::isDefault($operation->operationId) ? $action : $operation->operationId;
+                    $fullName = $group . $name;
+                    $source = "{$controller}::{$action} ({$operation->method} {$operation->path})";
+                    if (array_key_exists($fullName, $names)) {
+                        throw new RuntimeException("Duplicate route name '{$fullName}' for {$names[$fullName]} and {$source}. Set a unique operationId.");
+                    }
+                    $names[$fullName] = $source;
                     $middlewares = $this->resolveOperationMiddlewares($operation, $operation->path, $action);
-                    $batch = $operation->method === 'head' ? 0 : 1;
-                    $batches[$batch][$controller][] = $this->convertOperation($operation, $method, $middlewares);
+                    $batch = $this->registrationOrder($operation);
+                    $batches[$batch][$controller][] = $this->convertOperation($operation, $method, $name, $middlewares);
                 }
             }
         }
 
-        $bodies = $batches[0] === [] ? '' : '$heads = [];' . "\n";
-        foreach ($batches as $index => $batch) {
+        $hasHeads = false;
+        $bodies = '';
+        ksort($batches);
+        foreach ($batches as $order => $batch) {
             foreach ($batch as $controller => $operations) {
                 $closure = new Closure();
-                if ($index === 0) {
+                if (str_ends_with($order, '.head')) {
+                    $hasHeads = true;
                     $closure->addUse('heads')->setReference();
                 }
                 $closure->setBody(implode('', $operations));
@@ -170,11 +190,40 @@ class GenerateRoute extends Command
             }
         }
         // Restore the uncached HEAD lookup without changing the compilation order.
-        if ($batches[0] !== []) {
+        if ($hasHeads) {
+            $bodies = '$heads = [];' . "\n" . $bodies;
             $bodies .= 'foreach ($heads as $head) { Route::getRoutes()->add($head); }' . "\n";
         }
 
         return $bodies;
+    }
+
+    private function registrationOrder(Operation $operation): string
+    {
+        // Lexical order puts static segments before templates at the first difference.
+        $order = '';
+        foreach (explode('/', trim($operation->path, '/')) as $segment) {
+            $order .= str_contains($segment, '{') ? 'T' : 'S';
+        }
+
+        // The compiled matcher must see explicit HEAD before GET's implicit HEAD.
+        return $order . ($operation->method === 'head' ? '.head' : '.other');
+    }
+
+    /**
+     * @param ReflectionClass<object> $controller
+     * @param list<class-string> $controllers
+     */
+    private function registeredByAncestor(ReflectionClass $controller, ReflectionMethod $method, array $controllers): bool
+    {
+        $declaring = $method->getDeclaringClass()->getName();
+        while ($controller->getName() !== $declaring && ($controller = $controller->getParentClass()) !== false) {
+            if ($controller->isInstantiable() && in_array($controller->getName(), $controllers, true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -195,7 +244,7 @@ class GenerateRoute extends Command
      * @param list<string> $middlewares
      * @return Literal
      */
-    private function convertOperation(Operation $operation, ReflectionMethod $method, array $middlewares = []): Literal
+    private function convertOperation(Operation $operation, ReflectionMethod $method, string $name, array $middlewares): Literal
     {
         $action = $method->getName();
         $path = $operation->path;
@@ -222,17 +271,12 @@ class GenerateRoute extends Command
             $path = implode('/', $segments);
         }
 
-        // Determine the route name from operationId or fallback to action
-        $operationId = Generator::isDefault($operation->operationId)
-            ? $action
-            : $operation->operationId;
-
         $literal = match ($operation->method) {
             'head' => '$heads[] = Route::match([\'HEAD\'],?,?)->name(?)',
             'trace', 'query' => "Route::match(['" . strtoupper($operation->method) . "'],?,?)->name(?)",
             default => "Route::{$operation->method}(?,?)->name(?)",
         };
-        $arguments = [$path, $action, $operationId];
+        $arguments = [$path, $action, $name];
 
         if ($middlewares !== []) {
             $placeholders = implode(',', array_fill(0, count($middlewares), '?'));
