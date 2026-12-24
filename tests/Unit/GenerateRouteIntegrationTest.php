@@ -9,13 +9,48 @@ use Litalico\EgR2\Services\NameSpaceFindService;
 use Mockery;
 use OpenApi\Attributes\Query;
 use PHPUnit\Framework\Attributes\Test;
+use Tests\Fixtures\Routes\AbstractController;
+use Tests\Fixtures\Routes\ChildController;
+use Tests\Fixtures\Routes\DuplicateController;
 use Tests\Fixtures\Routes\ItemController;
+use Tests\Fixtures\Routes\ParentController;
 use Tests\Fixtures\Routes\QueryController;
 use Tests\Fixtures\Routes\VerbController;
+use Tests\Fixtures\Security\ResourceController;
 use Tests\TestCase;
 
 class GenerateRouteIntegrationTest extends TestCase
 {
+    #[Test]
+    public function inherited_operations_use_the_discovered_concrete_parent_once(): void
+    {
+        $this->loadRoutes([ChildController::class, ParentController::class, AbstractController::class]);
+        $this->get('/parent')->assertContent(ParentController::class);
+        $this->get('/inherited')->assertContent(ParentController::class);
+    }
+
+    #[Test]
+    public function inherited_operations_remain_available_on_the_only_concrete_controller(): void
+    {
+        $this->loadRoutes([AbstractController::class, ChildController::class]);
+        $this->get('/parent')->assertContent(ChildController::class);
+        $this->get('/inherited')->assertContent(ChildController::class);
+    }
+
+    #[Test]
+    public function duplicate_explicit_names_are_rejected(): void
+    {
+        $this->expectExceptionMessage('api.showResource');
+        $this->loadRoutes([ResourceController::class, DuplicateController::class]);
+    }
+
+    #[Test]
+    public function duplicate_fallback_names_identify_both_actions(): void
+    {
+        $this->expectExceptionMessageMatches('/api\.show.*ItemController::show.*DuplicateController::show.*operationId/');
+        $this->loadRoutes([ItemController::class, DuplicateController::class]);
+    }
+
     #[Test]
     public function only_trailing_optional_arguments_can_be_omitted(): void
     {

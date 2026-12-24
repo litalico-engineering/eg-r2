@@ -88,6 +88,7 @@ class GenerateRoute extends Command
             throw new RuntimeException($message);
         }
 
+        $names = [];
         foreach ($namespaces as $group => $namespaceName) {
             if (!is_string($namespaceName)) {
                 $message = sprintf('Invalid configuration namespace. namespace: %s', var_export($namespaces, true));
@@ -103,7 +104,7 @@ class GenerateRoute extends Command
             $group = is_string($group) ? $this->normalizeRouteNameGroup($group) : '';
 
             $closure = new Closure();
-            $bodies = $this->generateRoutes($controllers);
+            $bodies = $this->generateRoutes($controllers, $group, $names);
             if (empty($bodies)) {
                 continue;
             }
@@ -141,19 +142,36 @@ class GenerateRoute extends Command
         return "{$group}.";
     }
 
-    /** @param list<class-string> $controllers */
-    private function generateRoutes(array $controllers): string
+    /**
+     * @param list<class-string> $controllers
+     * @param array<string, string> $names
+     */
+    private function generateRoutes(array $controllers, string $group, array &$names): string
     {
         // The compiled matcher takes the first match, including implicit HEAD on GET.
         $batches = [[], []];
         foreach ($controllers as $controller) {
-            foreach ((new ReflectionClass($controller))->getMethods() as $method) {
+            $reflection = new ReflectionClass($controller);
+            if (!$reflection->isInstantiable()) {
+                continue;
+            }
+            foreach ($reflection->getMethods(ReflectionMethod::IS_PUBLIC) as $method) {
+                if ($this->registeredByAncestor($reflection, $method, $controllers)) {
+                    continue;
+                }
                 foreach ($method->getAttributes(Operation::class, ReflectionAttribute::IS_INSTANCEOF) as $attribute) {
                     $operation = $attribute->newInstance();
                     $action = $method->getName();
+                    $name = Generator::isDefault($operation->operationId) ? $action : $operation->operationId;
+                    $fullName = $group . $name;
+                    $source = "{$controller}::{$action} ({$operation->method} {$operation->path})";
+                    if (array_key_exists($fullName, $names)) {
+                        throw new RuntimeException("Duplicate route name '{$fullName}' for {$names[$fullName]} and {$source}. Set a unique operationId.");
+                    }
+                    $names[$fullName] = $source;
                     $middlewares = $this->resolveOperationMiddlewares($operation, $operation->path, $action);
                     $batch = $operation->method === 'head' ? 0 : 1;
-                    $batches[$batch][$controller][] = $this->convertOperation($operation, $method, $middlewares);
+                    $batches[$batch][$controller][] = $this->convertOperation($operation, $method, $name, $middlewares);
                 }
             }
         }
@@ -178,6 +196,22 @@ class GenerateRoute extends Command
     }
 
     /**
+     * @param ReflectionClass<object> $controller
+     * @param list<class-string> $controllers
+     */
+    private function registeredByAncestor(ReflectionClass $controller, ReflectionMethod $method, array $controllers): bool
+    {
+        $declaring = $method->getDeclaringClass()->getName();
+        while ($controller->getName() !== $declaring && ($controller = $controller->getParentClass()) !== false) {
+            if ($controller->isInstantiable() && in_array($controller->getName(), $controllers, true)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * @param class-string $controller The fully qualified class name of the controller.
      */
     private function controllerGroup(string $controller, Closure $closure): Literal
@@ -195,7 +229,7 @@ class GenerateRoute extends Command
      * @param list<string> $middlewares
      * @return Literal
      */
-    private function convertOperation(Operation $operation, ReflectionMethod $method, array $middlewares = []): Literal
+    private function convertOperation(Operation $operation, ReflectionMethod $method, string $name, array $middlewares): Literal
     {
         $action = $method->getName();
         $path = $operation->path;
@@ -222,17 +256,12 @@ class GenerateRoute extends Command
             $path = implode('/', $segments);
         }
 
-        // Determine the route name from operationId or fallback to action
-        $operationId = Generator::isDefault($operation->operationId)
-            ? $action
-            : $operation->operationId;
-
         $literal = match ($operation->method) {
             'head' => '$heads[] = Route::match([\'HEAD\'],?,?)->name(?)',
             'trace', 'query' => "Route::match(['" . strtoupper($operation->method) . "'],?,?)->name(?)",
             default => "Route::{$operation->method}(?,?)->name(?)",
         };
-        $arguments = [$path, $action, $operationId];
+        $arguments = [$path, $action, $name];
 
         if ($middlewares !== []) {
             $placeholders = implode(',', array_fill(0, count($middlewares), '?'));
