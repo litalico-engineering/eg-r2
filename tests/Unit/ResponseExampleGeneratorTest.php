@@ -111,6 +111,32 @@ class ResponseExampleGeneratorTest extends TestCase
     }
 
     #[Test]
+    public function uniqueArraysNeverOutgrowTheirFiniteDomain(): void
+    {
+        foreach ([
+            [new Items(enum: ['a', 'b', 'a']), ['a', 'b']],
+            [new Items(type: 'boolean'), [false, true]],
+            [new Items(type: 'integer', minimum: 1, maximum: 2), [1, 2]],
+            [new Items(type: 'integer', minimum: PHP_INT_MAX), [PHP_INT_MAX]],
+        ] as list($items, $allowed)) {
+            for ($seed = 0; $seed < 100; ++$seed) {
+                $generator = new ResponseExampleGenerator(self::$openApi, [], new Randomizer(new Mt19937($seed)));
+                $values = $generator->generate(new SchemaAttribute(type: 'array', uniqueItems: true, items: $items));
+                self::assertNotEmpty($values);
+                self::assertSame($values, array_unique($values));
+                foreach ($values as $value) {
+                    self::assertContains($value, $allowed);
+                }
+            }
+        }
+
+        $generator = new ResponseExampleGenerator(self::$openApi, ['type:boolean' => 'fixed']);
+        self::assertSame(['override'], $generator->generate(new SchemaAttribute(type: 'array', uniqueItems: true, items: new Items(type: 'boolean', example: 'override'))));
+        $this->expectException(InvalidOpenApiDefinitionException::class);
+        $generator->generate(new SchemaAttribute(type: 'array', uniqueItems: true, items: new Items(type: 'integer', minimum: 1, maximum: 2), minItems: 3));
+    }
+
+    #[Test]
     public function refsCompositionAndCyclesResolveAgainstTheScannedDocument(): void
     {
         $example = (new ResponseExampleGenerator(self::$openApi, []))->generateForClass(FacilityResponse::class);

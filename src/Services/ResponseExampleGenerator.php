@@ -21,6 +21,7 @@ use function array_filter;
 use function array_is_list;
 use function array_key_exists;
 use function array_pop;
+use function array_slice;
 use function array_values;
 use function bin2hex;
 use function ceil;
@@ -143,7 +144,9 @@ final class ResponseExampleGenerator
         }
 
         if ($this->isDefined($schema->enum)) {
-            return $this->enumValue($schema->enum, $path);
+            $values = $this->enumValues($schema->enum, $path);
+
+            return $values[$this->randomizer->getInt(0, count($values) - 1)];
         }
 
         if ($this->isDefined($schema->default)) {
@@ -179,8 +182,7 @@ final class ResponseExampleGenerator
             'object' => $this->properties($schema, $path) ?: new stdClass(),
             'array' => $this->arrayValue($schema, $path),
             'string' => $this->stringValue($schema, $path),
-            'integer' => $this->number($schema, $path, true),
-            'number' => $this->number($schema, $path, false),
+            'integer', 'number' => $this->number($schema, $path),
             'boolean' => $this->randomizer->getInt(0, 1) === 1,
             'null' => null,
             default => $this->invalid($path, sprintf('Cannot generate an example for OpenAPI type "%s".', $type)),
@@ -454,23 +456,35 @@ final class ResponseExampleGenerator
 
         $minimum ??= min($cyclic ? 0 : 1, $maximum ?? 1);
         $maximum = min($maximum ?? ($minimum + self::DEFAULT_ITEMS_SPAN), $cyclic ? $minimum : self::MAX_EXAMPLE_ITEMS);
-        $count = $this->randomizer->getInt($minimum, $maximum);
-        if ($count === 0) {
-            return [];
+        $unique = $schema->uniqueItems === true;
+        if ($unique && $maximum > 0) {
+            $domain = $this->finiteDomain($items, $path);
+            if ($domain !== null) {
+                $maximum = min($maximum, count($domain));
+                if ($minimum > $maximum) {
+                    $this->invalid($path, 'uniqueItems cannot be satisfied with the item schema.');
+                }
+
+                return array_slice($this->randomizer->shuffleArray($domain), 0, $this->randomizer->getInt($minimum, $maximum));
+            }
         }
 
-        $unique = $this->isDefined($schema->uniqueItems) && $schema->uniqueItems === true;
+        return $this->sampleItems($schema, $items, $path, $this->randomizer->getInt($minimum, $maximum));
+    }
+
+    /** @return list<mixed> */
+    private function sampleItems(Schema $schema, Schema $items, string $path, int $count): array
+    {
         $values = [];
         $seen = [];
-        // ponytail: uniqueItems is satisfied by resampling duplicates; enumerate the value space if small enums make this fail.
         for ($attempt = 0; count($values) < $count; ++$attempt) {
             if ($attempt >= $count * 10) {
                 $this->invalid($path, 'uniqueItems cannot be satisfied with the item schema.');
             }
             $value = $this->value($items, sprintf('%s[%d]', $path, count($values)));
-            if ($unique) {
+            if ($schema->uniqueItems === true) {
                 $key = serialize($value);
-                if (isset($seen[$key])) {
+                if (array_key_exists($key, $seen)) {
                     continue;
                 }
                 $seen[$key] = true;
@@ -481,44 +495,90 @@ final class ResponseExampleGenerator
         return $values;
     }
 
-    private function number(Schema $schema, string $path, bool $integer): int|float
+    /** @return list<mixed>|null */
+    private function finiteDomain(Schema $items, string $path): ?array
     {
-        $minimum = $this->isDefined($schema->minimum) ? $this->bound($schema->minimum, $integer, true, $path) : null;
-        $maximum = $this->isDefined($schema->maximum) ? $this->bound($schema->maximum, $integer, false, $path) : null;
+        if ($this->isDefined($items->example)) {
+            return [$items->example];
+        }
+        if ($this->rule($items) !== null) {
+            return null;
+        }
+        if ($this->isDefined($items->enum)) {
+            $values = [];
+            foreach ($this->enumValues($items->enum, $path) as $value) {
+                $values[serialize($value)] = $value;
+            }
 
-        if ($this->isDefined($schema->exclusiveMinimum)) {
-            if (is_bool($schema->exclusiveMinimum)) {
-                if ($schema->exclusiveMinimum && $minimum === null) {
-                    $this->invalid($path, 'exclusiveMinimum requires minimum when expressed as a boolean.');
-                }
-                if ($schema->exclusiveMinimum && (!$integer || (float) $minimum === (float) $schema->minimum)) {
-                    $minimum = $this->step($minimum, 1, $integer, $path);
-                }
-            } else {
-                $exclusiveMinimum = $this->step($this->bound($schema->exclusiveMinimum, $integer, false, $path), 1, $integer, $path);
-                $minimum = $minimum === null ? $exclusiveMinimum : max($minimum, $exclusiveMinimum);
+            return array_values($values);
+        }
+        if ($this->isDefined($items->default)) {
+            return [$items->default];
+        }
+        if ($this->isDefined($items->ref) || $this->isDefined($items->allOf) || $this->isDefined($items->oneOf) || $this->isDefined($items->anyOf)) {
+            return null;
+        }
+        $type = $this->resolveType($items);
+        if ($type === 'boolean') {
+            return [false, true];
+        }
+        if ($type === 'integer' && !$this->isDefined($items->multipleOf)) {
+            list($low, $high) = $this->numberBounds($items, $path);
+            if ($high - $low < self::MAX_EXAMPLE_ITEMS) {
+                return range($low, $high);
             }
         }
-        if ($this->isDefined($schema->exclusiveMaximum)) {
-            if (is_bool($schema->exclusiveMaximum)) {
-                if ($schema->exclusiveMaximum && $maximum === null) {
-                    $this->invalid($path, 'exclusiveMaximum requires maximum when expressed as a boolean.');
-                }
-                if ($schema->exclusiveMaximum && (!$integer || (float) $maximum === (float) $schema->maximum)) {
-                    $maximum = $this->step($maximum, -1, $integer, $path);
-                }
-            } else {
-                $exclusiveMaximum = $this->step($this->bound($schema->exclusiveMaximum, $integer, true, $path), -1, $integer, $path);
-                $maximum = $maximum === null ? $exclusiveMaximum : min($maximum, $exclusiveMaximum);
-            }
-        }
 
-        $minimum ??= $maximum === null ? 0 : max($maximum, PHP_INT_MIN + self::DEFAULT_NUMBER_SPAN) - self::DEFAULT_NUMBER_SPAN;
-        $maximum ??= min($minimum, PHP_INT_MAX - self::DEFAULT_NUMBER_SPAN) + self::DEFAULT_NUMBER_SPAN;
+        return null;
+    }
+
+    /** @return array{int|float, int|float} */
+    private function numberBounds(Schema $schema, string $path): array
+    {
+        $minimum = $this->numericLimit($schema, $path, 1);
+        $maximum = $this->numericLimit($schema, $path, -1);
+        $minimum ??= $maximum === null ? 0 : $maximum - self::DEFAULT_NUMBER_SPAN;
+        $maximum ??= $minimum + self::DEFAULT_NUMBER_SPAN;
+        if ($this->resolveType($schema) === 'integer') {
+            $minimum = is_int($minimum) ? $minimum : PHP_INT_MIN;
+            $maximum = is_int($maximum) ? $maximum : PHP_INT_MAX;
+        }
         if ($minimum > $maximum) {
             $this->invalid($path, 'Numeric minimum is greater than maximum.');
         }
 
+        return [$minimum, $maximum];
+    }
+
+    private function numericLimit(Schema $schema, string $path, int $direction): int|float|null
+    {
+        $integer = $this->resolveType($schema) === 'integer';
+        $lower = $direction === 1;
+        $raw = $lower ? $schema->minimum : $schema->maximum;
+        $exclusive = $lower ? $schema->exclusiveMinimum : $schema->exclusiveMaximum;
+        $limit = $this->isDefined($raw) ? $this->bound($raw, $integer, $lower, $path) : null;
+        if (!$this->isDefined($exclusive) || $exclusive === false) {
+            return $limit;
+        }
+        if ($exclusive === true) {
+            if ($limit === null) {
+                $this->invalid($path, $lower ? 'exclusiveMinimum requires minimum when expressed as a boolean.' : 'exclusiveMaximum requires maximum when expressed as a boolean.');
+            }
+
+            return $integer && (float) $limit !== (float) $raw ? $limit : $this->step($limit, $direction, $integer, $path);
+        }
+        $strict = $this->step($this->bound($exclusive, $integer, !$lower, $path), $direction, $integer, $path);
+        if ($limit === null) {
+            return $strict;
+        }
+
+        return $lower ? max($limit, $strict) : min($limit, $strict);
+    }
+
+    private function number(Schema $schema, string $path): int|float
+    {
+        $integer = $this->resolveType($schema) === 'integer';
+        list($minimum, $maximum) = $this->numberBounds($schema, $path);
         if ($this->isDefined($schema->multipleOf)) {
             $multipleOf = $schema->multipleOf;
             if ($multipleOf <= 0) {
@@ -796,26 +856,26 @@ final class ResponseExampleGenerator
         return $characters;
     }
 
-    private function enumValue(mixed $enum, string $path): mixed
+    /** @return non-empty-list<mixed> */
+    private function enumValues(mixed $enum, string $path): array
     {
         if (is_string($enum) && is_a($enum, UnitEnum::class, true)) {
             $enum = $enum::cases();
         }
-        if (is_array($enum)) {
-            $values = array_values($enum);
-            if ($values === []) {
-                $this->invalid($path, 'Enum does not contain a supported example value.');
-            }
-            $value = $values[$this->randomizer->getInt(0, count($values) - 1)];
-
-            return match (true) {
+        $values = [];
+        foreach (is_array($enum) ? $enum : [$enum] as $value) {
+            $values[] = match (true) {
                 $value instanceof BackedEnum => $value->value,
                 $value instanceof UnitEnum => $value->name,
                 default => $value,
             };
         }
 
-        return $enum;
+        if ($values === []) {
+            $this->invalid($path, 'Enum does not contain a supported example value.');
+        }
+
+        return $values;
     }
 
     private function isDefined(mixed $value): bool
