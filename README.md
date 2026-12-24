@@ -34,7 +34,12 @@ see. https://zircote.github.io/swagger-php/guide/attributes.html
 > No need to define routing for Controller methods
 
 2. Configure the `config/eg_r2.php` (if you published it in step 2 of Installation)  
-Describe the namespace of the Controller that describes the OpenAPI Attribute.  
+List controller namespaces or map route name prefixes to namespaces (e.g. `'api' => 'App\Http\Controllers'`).
+Generation includes sub-namespaces from the project's Composer PSR-4 mappings, including active development mappings.
+The most specific configured namespace owns each controller. For repeated namespaces, the first entry wins.
+Review the generated file for newly included routes when upgrading.
+Route names use `operationId` or the method name and must be unique after prefixing.
+
 If you didn't publish the config file, you can create it manually at `config/eg_r2.php`:
     ```php
     <?php
