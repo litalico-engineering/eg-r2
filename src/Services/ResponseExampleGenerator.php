@@ -25,6 +25,7 @@ use function array_pop;
 use function array_replace;
 use function array_slice;
 use function array_values;
+use function basename;
 use function bin2hex;
 use function ceil;
 use function chr;
@@ -197,7 +198,65 @@ final class ResponseExampleGenerator
         $available = array_filter($branches, fn (Schema $branch): bool => !$this->repeatsReference($branch, $path));
         $index = $this->randomizer->pickArrayKeys($available === [] ? $branches : $available, 1)[0];
 
-        return $this->value($branches[$index], sprintf('%s.%s[%d]', $path, $composition, $index));
+        $branch = $branches[$index];
+        $value = $this->value($branch, sprintf('%s.%s[%d]', $path, $composition, $index));
+        if (!$this->isDefined($schema->properties) && !$this->isDefined($schema->discriminator)) {
+            return $value;
+        }
+        if (!$value instanceof stdClass && (!is_array($value) || array_is_list($value))) {
+            $this->invalid($path, sprintf('%s branch must generate an object.', $composition));
+        }
+
+        $fields = array_replace((array) $value, $this->properties($schema, $path));
+        if ($this->isDefined($schema->discriminator)) {
+            $this->applyDiscriminator($schema, $branch, $fields, $path);
+        }
+
+        return $this->objectValue($fields);
+    }
+
+    /** @param array<mixed> $fields */
+    private function applyDiscriminator(Schema $schema, Schema $branch, array &$fields, string $path): void
+    {
+        $name = $schema->discriminator->propertyName;
+        $ref = $branch->ref;
+        if (!$this->isDefined($name) || !$this->isDefined($ref) || !is_string($ref)) {
+            $this->invalid($path, 'Discriminator requires a property name and a referenced branch.');
+        }
+        $target = $this->target($ref, $path);
+        $tag = basename($ref);
+        $mapping = $schema->discriminator->mapping;
+        if ($this->isDefined($mapping)) {
+            foreach ($mapping as $key => $destination) {
+                if ($destination !== $ref && $destination !== $tag) {
+                    continue;
+                }
+                $tag = (string) $key;
+
+                break;
+            }
+        }
+
+        foreach ([$schema, $target] as $source) {
+            if (!$this->isDefined($source->properties)) {
+                continue;
+            }
+            foreach ($source->properties as $property) {
+                if ($property->property !== $name) {
+                    continue;
+                }
+                if ($this->writeOnly($property, $path)) {
+                    $this->invalid($path, 'Discriminator cannot be writeOnly.');
+                }
+                if ($this->isDefined($property->example) || $this->rule($property) !== null || $this->isDefined($property->default)) {
+                    return;
+                }
+                if ($this->isDefined($property->enum) && !in_array($tag, $this->enumValues($property->enum, $path), true)) {
+                    $this->invalid($path, 'Discriminator does not match the property enum.');
+                }
+            }
+        }
+        $fields[$name] = $tag;
     }
 
     /** @param array<string, true> $seen */
