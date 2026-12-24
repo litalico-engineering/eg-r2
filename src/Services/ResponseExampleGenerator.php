@@ -132,7 +132,7 @@ final class ResponseExampleGenerator
         return $this->value($schema, '$');
     }
 
-    private function value(Schema $schema, string $path, bool $nullable = false): mixed
+    private function value(Schema $schema, string $path): mixed
     {
         if ($this->isDefined($schema->example)) {
             return $schema->example;
@@ -153,9 +153,11 @@ final class ResponseExampleGenerator
             return $schema->default;
         }
 
-        $nullable = $nullable || $this->isNullable($schema);
+        if ($this->isNullable($schema) && $this->repeatsReference($schema)) {
+            return null;
+        }
         if ($this->isDefined($schema->ref)) {
-            return $this->reference($schema, $path, $nullable);
+            return $this->reference($schema, $path);
         }
 
         if ($this->isDefined($schema->allOf)) {
@@ -164,14 +166,7 @@ final class ResponseExampleGenerator
 
         foreach (['oneOf', 'anyOf'] as $composition) {
             if ($this->isDefined($schema->{$composition})) {
-                /** @var list<Schema> $branches */
-                $branches = array_values($schema->{$composition});
-                if ($branches === []) {
-                    $this->invalid($path, sprintf('%s must contain at least one schema.', $composition));
-                }
-                $index = $this->randomizer->getInt(0, count($branches) - 1);
-
-                return $this->value($branches[$index], sprintf('%s.%s[%d]', $path, $composition, $index), $nullable);
+                return $this->choice($schema, $composition, $path);
             }
         }
 
@@ -187,6 +182,39 @@ final class ResponseExampleGenerator
             'null' => null,
             default => $this->invalid($path, sprintf('Cannot generate an example for OpenAPI type "%s".', $type)),
         };
+    }
+
+    /** @param 'oneOf'|'anyOf' $composition */
+    private function choice(Schema $schema, string $composition, string $path): mixed
+    {
+        /** @var list<Schema> $branches */
+        $branches = array_values($schema->{$composition});
+        if ($branches === []) {
+            $this->invalid($path, sprintf('%s must contain at least one schema.', $composition));
+        }
+        $available = array_filter($branches, fn (Schema $branch): bool => !$this->repeatsReference($branch));
+        $index = $this->randomizer->pickArrayKeys($available === [] ? $branches : $available, 1)[0];
+
+        return $this->value($branches[$index], sprintf('%s.%s[%d]', $path, $composition, $index));
+    }
+
+    private function repeatsReference(Schema $schema): bool
+    {
+        if (is_string($schema->ref) && in_array($schema->ref, $this->refStack, true)) {
+            return true;
+        }
+        foreach (['allOf', 'oneOf', 'anyOf'] as $key) {
+            if (!$this->isDefined($schema->{$key})) {
+                continue;
+            }
+            foreach ($schema->{$key} as $branch) {
+                if ($this->repeatsReference($branch)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private function rule(Schema $schema): ?string
@@ -229,16 +257,13 @@ final class ResponseExampleGenerator
         return !is_string($rule) && is_callable($rule) ? $rule($schema, $path) : $rule;
     }
 
-    private function reference(Schema $schema, string $path, bool $nullable): mixed
+    private function reference(Schema $schema, string $path): mixed
     {
         $ref = $schema->ref;
         if (!is_string($ref)) {
             $this->invalid($path, '$ref must be a string.');
         }
         if (in_array($ref, $this->refStack, true)) {
-            if ($nullable) {
-                return null;
-            }
             $this->invalid($path, sprintf('Recursive $ref "%s" cannot be resolved without a nullable or empty-array escape.', $ref));
         }
 
@@ -452,7 +477,7 @@ final class ResponseExampleGenerator
         if ($items === null) {
             return $minimum === null || $minimum === 0 ? [] : range(1, $minimum);
         }
-        $cyclic = is_string($items->ref) && in_array($items->ref, $this->refStack, true);
+        $cyclic = $this->repeatsReference($items);
 
         $minimum ??= min($cyclic ? 0 : 1, $maximum ?? 1);
         $maximum = min($maximum ?? ($minimum + self::DEFAULT_ITEMS_SPAN), $cyclic ? $minimum : self::MAX_EXAMPLE_ITEMS);
