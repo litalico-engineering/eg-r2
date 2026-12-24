@@ -19,6 +19,7 @@ use ReflectionProperty;
 use ReflectionType;
 use stdClass;
 use function is_array;
+use function is_object;
 
 /**
  * If the OpenApi attribute is embedded in the form request class along  with the Property addition,
@@ -77,7 +78,8 @@ trait FormRequestPropertyHandlerTrait
 
         if (
             $requestValue !== null &&
-            $propertyType !== null &&
+            $propertyType instanceof ReflectionNamedType &&
+            !is_object($requestValue) &&
             !$propertyType->isBuiltin()
         ) {
             return $this->initializationFormRequest($propertyType->getName(), $validator, $fieldName);
@@ -163,6 +165,7 @@ trait FormRequestPropertyHandlerTrait
             'float' => (float) $value,
             'bool' => filter_var($value, FILTER_VALIDATE_BOOLEAN),
             'string' => (string) $value,
+            'object' => (object) $value,
             'array' => is_array($value) ? $value : [$value],
             default => $value,
         };
