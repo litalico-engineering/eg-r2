@@ -39,10 +39,12 @@ use function is_a;
 use function is_array;
 use function is_bool;
 use function is_callable;
+use function is_float;
 use function is_int;
 use function is_string;
 use function ltrim;
 use function max;
+use function mb_strlen;
 use function min;
 use function ord;
 use function preg_match;
@@ -147,13 +149,13 @@ final class ResponseExampleGenerator
             return $this->applyRule($this->rules[$rule], $schema, $path);
         }
 
-        if ($this->isDefined($schema->enum)) {
+        if ($this->hasDirectEnum($schema)) {
             $values = $this->enumValues($schema->enum, $path);
 
             return $values[$this->randomizer->getInt(0, count($values) - 1)];
         }
 
-        if ($this->isDefined($schema->default)) {
+        if ($this->useDefault($schema)) {
             return $schema->default;
         }
 
@@ -208,7 +210,7 @@ final class ResponseExampleGenerator
             $this->invalid($path, sprintf('%s branch must generate an object.', $composition));
         }
 
-        $fields = $this->properties($schema, $path, (array) $value);
+        $fields = $this->properties($schema, $path, (array) $value, $branch);
         if ($this->isDefined($schema->discriminator) && $this->isDefined($branch->ref)) {
             $this->applyDiscriminator($schema, $branch, $fields, $path);
         }
@@ -410,11 +412,24 @@ final class ResponseExampleGenerator
             }
             $type = $branchType;
         }
-        if (!in_array($type, ['', 'object', 'array'], true)) {
+        if ($type === '' && !array_filter($parts, fn (Schema $part): bool => $this->isDefined($part->enum))) {
+            return null;
+        }
+        if (!in_array($type, ['object', 'array'], true)) {
             return $this->scalarIntersection($type, $parts, $path);
         }
 
         return null;
+    }
+
+    private function hasDirectEnum(Schema $schema): bool
+    {
+        return $this->isDefined($schema->enum) && !$this->isDefined($schema->allOf);
+    }
+
+    private function useDefault(Schema $schema): bool
+    {
+        return $this->isDefined($schema->default) && !$this->isDefined($schema->enum);
     }
 
     private function allOf(Schema $schema, string $path): mixed
@@ -442,8 +457,12 @@ final class ResponseExampleGenerator
     private function scalarIntersection(string $type, array $parts, string $path): Schema
     {
         $constraints = ['type' => $type];
+        $enums = [];
         foreach ($parts as $part) {
-            foreach (['minimum', 'maximum', 'minLength', 'maxLength', 'format', 'pattern', 'enum', 'example', 'default', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as $key) {
+            if ($this->isDefined($part->enum)) {
+                $enums[] = $part->enum;
+            }
+            foreach (['minimum', 'maximum', 'minLength', 'maxLength', 'format', 'pattern', 'example', 'default', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as $key) {
                 if (!$this->isDefined($part->{$key})) {
                     continue;
                 }
@@ -466,16 +485,95 @@ final class ResponseExampleGenerator
                     $constraints[$key] = match ($key) {
                         'minimum', 'minLength', 'exclusiveMinimum' => max($constraints[$key], $value),
                         'maximum', 'maxLength', 'exclusiveMaximum' => min($constraints[$key], $value),
-                        'enum' => is_array($value) && is_array($constraints[$key])
-                            ? array_values(array_filter($constraints[$key], static fn ($item): bool => in_array($item, $value, true)))
-                            : $this->invalid($path, 'Conflicting allOf enums.'),
                         default => $this->invalid($path, sprintf('Conflicting allOf constraint "%s".', $key)),
                     };
                 }
             }
         }
 
+        $scalar = new Schema($constraints);
+        if ($enums === [] || $this->isDefined($scalar->example) || $this->rule($scalar) !== null) {
+            return $scalar;
+        }
+
+        $constraints['enum'] = $this->eligibleValues($scalar, $enums, $path);
+
         return new Schema($constraints);
+    }
+
+    /**
+     * @param non-empty-list<mixed> $enums
+     * @return list<mixed>
+     */
+    private function eligibleValues(Schema $scalar, array $enums, string $path): array
+    {
+        $domain = null;
+        foreach ($enums as $enum) {
+            $eligible = [];
+            foreach ($this->enumValues($enum, $path) as $value) {
+                // JSON treats 4 and 4.0 as equal, but never equates them with "4" or true.
+                $key = $value;
+                if (is_float($value) && floor($value) === $value && $value >= PHP_INT_MIN && $value < PHP_INT_MAX) {
+                    $key = (int) $value;
+                }
+                $value = $scalar->type === 'integer' ? $key : $value;
+                $index = serialize($key);
+                if (($domain === null || array_key_exists($index, $domain)) && $this->matchesScalar($scalar, $value)) {
+                    $eligible[$index] = $value;
+                }
+            }
+            if ($eligible === []) {
+                $this->invalid($path, 'No enum value satisfies the scalar constraints.');
+            }
+            $domain = $eligible;
+        }
+
+        return array_values($domain);
+    }
+
+    private function matchesScalar(Schema $schema, mixed $value): bool
+    {
+        $type = $schema->type;
+        if (is_string($value)) {
+            $length = mb_strlen($value, 'UTF-8');
+
+            return ($type === '' || $type === 'string')
+                && (!$this->isDefined($schema->minLength) || $length >= $schema->minLength)
+                && (!$this->isDefined($schema->maxLength) || $length <= $schema->maxLength)
+                && (!$this->isDefined($schema->pattern) || $this->matchesPattern($value, $schema->pattern))
+                && (!$this->isDefined($schema->format) || $this->validFormat($value, $schema->format));
+        }
+        if (!is_int($value) && !is_float($value)) {
+            return $type === '' || ($type === 'boolean' && is_bool($value)) || ($type === 'null' && $value === null);
+        }
+
+        return ($type === '' || $type === 'number' || ($type === 'integer' && is_int($value)))
+            && $this->matchesNumber($schema, $value);
+    }
+
+    private function matchesNumber(Schema $schema, int|float $value): bool
+    {
+        if ($this->isDefined($schema->multipleOf) && !$this->isMultiple($value, $schema->multipleOf)) {
+            return false;
+        }
+
+        return (!$this->isDefined($schema->minimum) || $value >= $schema->minimum)
+            && (!$this->isDefined($schema->maximum) || $value <= $schema->maximum)
+            && (!$this->isDefined($schema->exclusiveMinimum) || $value > $schema->exclusiveMinimum)
+            && (!$this->isDefined($schema->exclusiveMaximum) || $value < $schema->exclusiveMaximum);
+    }
+
+    private function isMultiple(int|float $value, int|float $step): bool
+    {
+        if ($step <= 0) {
+            return false;
+        }
+        if (is_int($value) && is_int($step)) {
+            return $value % $step === 0;
+        }
+        $ratio = $value / $step;
+
+        return abs($ratio - round($ratio)) <= PHP_FLOAT_EPSILON * abs($ratio);
     }
 
     /**
@@ -516,29 +614,65 @@ final class ResponseExampleGenerator
         return $this->writeOnly($target, $path, $seen);
     }
 
+    /** @return array<string|int, Property> */
+    private function branchProperties(?Schema $branch, string $path): array
+    {
+        if ($branch === null || $this->isDefined($branch->example) || $this->rule($branch) !== null) {
+            return [];
+        }
+        $selected = [];
+        foreach ($this->intersectionParts($branch, $path) as $part) {
+            if (!$this->isDefined($part->properties)) {
+                continue;
+            }
+            foreach ($part->properties as $field) {
+                $selected[$field->property] = $field;
+            }
+        }
+
+        return $selected;
+    }
+
     /**
      * @param array<mixed> $example
      * @return array<mixed>
      */
-    private function properties(Schema $schema, string $path, array $example = []): array
+    private function properties(Schema $schema, string $path, array $example = [], ?Schema $branch = null): array
     {
         if (!$this->isDefined($schema->properties)) {
             return $example;
         }
 
+        $selected = $this->branchProperties($branch, $path);
         foreach ($schema->properties as $property) {
             if (!$this->isDefined($property->property) || $property->property === '') {
                 $this->invalid($path, 'Object properties must define a property name.');
             }
-            if ($this->writeOnly($property, $path . '.' . $property->property)) {
-                unset($example[$property->property]);
+            $name = $property->property;
+            $fieldPath = $path . '.' . $name;
+            $field = $selected[$name] ?? null;
+            if ($this->writeOnly($property, $fieldPath) || ($field !== null && $this->writeOnly($field, $fieldPath))) {
+                unset($example[$name]);
 
                 continue;
             }
-            if (array_key_exists($property->property, $example) && !$this->isDefined($property->example)) {
+            if (!array_key_exists($name, $example) || $this->isDefined($property->example)) {
+                $example[$name] = $this->value($property, $fieldPath);
+
                 continue;
             }
-            $example[$property->property] = $this->value($property, $path . '.' . $property->property);
+            if ($field === null || $this->isDefined($field->example) || $this->rule($field) !== null || $this->useDefault($field)) {
+                continue;
+            }
+            if ($this->rule($property) !== null || $this->useDefault($property)) {
+                $example[$name] = $this->value($property, $fieldPath);
+
+                continue;
+            }
+            $scalar = $this->scalarSchema(new Schema(['allOf' => [$field, $property]]), $fieldPath);
+            if ($scalar !== null) {
+                $example[$name] = $this->value($scalar, $fieldPath);
+            }
         }
 
         return $example;
@@ -656,7 +790,7 @@ final class ResponseExampleGenerator
 
             return $dynamic ? null : [$custom];
         }
-        if ($this->isDefined($items->enum)) {
+        if ($this->hasDirectEnum($items)) {
             $values = [];
             foreach ($this->enumValues($items->enum, $path) as $value) {
                 $values[serialize($value)] = $value;
@@ -664,7 +798,7 @@ final class ResponseExampleGenerator
 
             return array_values($values);
         }
-        if ($this->isDefined($items->default)) {
+        if ($this->useDefault($items)) {
             return [$items->default];
         }
         $ref = $items->ref;
