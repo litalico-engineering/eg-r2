@@ -394,7 +394,7 @@ When a class declares multiple schemas, pass the component name as the second ar
 
 For each schema the value is resolved in this order: `example`, a matching custom rule, a random `enum` value, `default`, then a random value for its type.
 Random values honor `minimum`, `maximum`, exclusive bounds, and `multipleOf`, `minLength`, `maxLength`, and supported `pattern` syntax (ASCII only), and `minItems`, `maxItems`, and `uniqueItems`.
-`date`, `date-time`, `email`, and `uuid` formats produce valid values.
+`date`, `date-time`, `email`, and `uuid` formats produce valid values. With a pattern, the generator tries a pattern candidate and a format candidate, then throws if neither satisfies both. Generated strings are capped at 65,536 characters.
 Properties marked `writeOnly` are omitted; an object without generated properties is an empty object (`{}`), not an empty array.
 
 An unconstrained schema yields `{}` and an array without `items` defaults to `[]`. Generated arrays are limited to 10,000 items.
