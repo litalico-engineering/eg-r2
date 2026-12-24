@@ -397,7 +397,8 @@ Random values honor `minimum`, `maximum`, exclusive bounds, and `multipleOf`, `m
 `date`, `date-time`, `email`, and `uuid` formats produce valid values.
 Properties marked `writeOnly` are omitted; an object without generated properties is an empty object (`{}`), not an empty array.
 
-`allOf` merges the generated objects of every branch; `oneOf` and `anyOf` pick one branch at random.
+An unconstrained schema yields `{}` and an array without `items` defaults to `[]`. Generated arrays are limited to 10,000 items.
+`allOf` merges object properties or combines compatible scalar constraints; `oneOf` and `anyOf` pick one branch at random.
 A recursive `$ref` produces `null` when the referencing schema is nullable, or an empty array when it is the item schema of an array without `minItems`; otherwise it is reported as invalid.
 
 Pass a seeded `Random\Randomizer` to make output reproducible, for example in tests:

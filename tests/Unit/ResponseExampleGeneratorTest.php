@@ -62,6 +62,23 @@ class ResponseExampleGeneratorTest extends TestCase
     }
 
     #[Test]
+    public function unconstrainedArraysAndScalarIntersections(): void
+    {
+        $generator = new ResponseExampleGenerator(self::$openApi, []);
+        self::assertSame([], $generator->generate(new SchemaAttribute(type: 'array')));
+        self::assertCount(2, $generator->generate(new SchemaAttribute(type: 'array', minItems: 2)));
+        self::assertSame(['plan' => 'a'], $generator->generate(new SchemaAttribute(properties: [
+            new Property(property: 'plan', nullable: true, allOf: [new SchemaAttribute(ref: '#/components/schemas/TwoA')]),
+        ])));
+        self::assertSame(3, $generator->generate(new SchemaAttribute(allOf: [
+            new SchemaAttribute(type: 'integer', minimum: 3),
+            new SchemaAttribute(type: 'integer', maximum: 3),
+        ])));
+        $this->expectException(InvalidOpenApiDefinitionException::class);
+        $generator->generate(new SchemaAttribute(allOf: [new SchemaAttribute(type: 'string'), new SchemaAttribute(type: 'integer')]));
+    }
+
+    #[Test]
     public function refsCompositionAndCyclesResolveAgainstTheScannedDocument(): void
     {
         $example = (new ResponseExampleGenerator(self::$openApi, []))->generateForClass(FacilityResponse::class);
@@ -200,6 +217,12 @@ class ResponseExampleGeneratorTest extends TestCase
      */
     public static function objectSchemasWithoutProperties(): iterable
     {
+        yield 'empty schema' => [new SchemaAttribute(), '{}'];
+        yield 'description only' => [new SchemaAttribute(description: 'x'), '{}'];
+        yield 'constraint only branch' => [new SchemaAttribute(allOf: [
+            new SchemaAttribute(properties: [new Property(property: 'a', example: 1)]),
+            new SchemaAttribute(required: ['a']),
+        ]), '{"a":1}'];
         yield 'bare object' => [new SchemaAttribute(type: 'object'), '{}'];
         yield 'additionalProperties map' => [new SchemaAttribute(type: 'object', additionalProperties: new AdditionalProperties(type: 'string')), '{}'];
         yield 'only writeOnly properties' => [new SchemaAttribute(properties: [new Property(property: 'secret', type: 'string', writeOnly: true)]), '{}'];
@@ -334,6 +357,10 @@ class ResponseExampleGeneratorTest extends TestCase
     {
         $string = static fn (string $pattern, ?int $minLength = null, ?int $maxLength = null): Closure => static fn (ResponseExampleGenerator $generator): mixed => $generator->generate(new SchemaAttribute(type: 'string', pattern: $pattern, minLength: $minLength, maxLength: $maxLength));
 
+        yield 'unrepresentable example size' => [
+            static fn (ResponseExampleGenerator $generator): mixed => $generator->generate(new SchemaAttribute(type: 'array', minItems: PHP_INT_MAX)),
+            '$: Array minimum exceeds the example size limit.',
+        ];
         yield 'minItems above maxItems' => [
             static fn (ResponseExampleGenerator $generator): mixed => $generator->generate(new SchemaAttribute(properties: [
                 new Property(property: 'items', type: 'array', minItems: 3, maxItems: 1, items: new Items(type: 'string')),

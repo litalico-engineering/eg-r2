@@ -61,6 +61,7 @@ use function substr;
  */
 final class ResponseExampleGenerator
 {
+    private const MAX_EXAMPLE_ITEMS = 10_000;
     private const DEFAULT_ITEMS_SPAN = 2;
     private const DEFAULT_LENGTH_SPAN = 8;
     private const DEFAULT_NUMBER_SPAN = 1000;
@@ -173,6 +174,7 @@ final class ResponseExampleGenerator
         $type = $this->resolveType($schema);
 
         return match ($type) {
+            '' => new stdClass(),
             'object' => $this->properties($schema, $path) ?: new stdClass(),
             'array' => $this->arrayValue($schema, $path),
             'string' => $this->stringValue($schema, $path),
@@ -237,6 +239,16 @@ final class ResponseExampleGenerator
             $this->invalid($path, sprintf('Recursive $ref "%s" cannot be resolved without a nullable or empty-array escape.', $ref));
         }
 
+        $target = $this->target($ref, $path);
+        $this->refStack[] = $ref;
+        $value = $this->value($target, $path);
+        array_pop($this->refStack);
+
+        return $value;
+    }
+
+    private function target(string $ref, string $path): Schema
+    {
         try {
             $target = $this->openApi->ref($ref);
         } catch (OpenApiException $exception) {
@@ -246,18 +258,29 @@ final class ResponseExampleGenerator
             $this->invalid($path, sprintf('$ref "%s" does not resolve to a schema.', $ref));
         }
 
-        $this->refStack[] = $ref;
-        $value = $this->value($target, $path);
-        array_pop($this->refStack);
-
-        return $value;
+        return $target;
     }
 
-    /**
-     * @return array<mixed>|stdClass
-     */
-    private function allOf(Schema $schema, string $path): array|stdClass
+    private function allOf(Schema $schema, string $path): mixed
     {
+        $type = $this->resolveType($schema);
+        $parts = [];
+        foreach ($schema->allOf as $branch) {
+            $part = $this->isDefined($branch->ref) && is_string($branch->ref) ? $this->target($branch->ref, $path) : $branch;
+            $parts[] = $part;
+            $branchType = $this->resolveType($part);
+            if ($branchType === '') {
+                continue;
+            }
+            if ($type !== '' && $type !== $branchType) {
+                $this->invalid($path, 'Incompatible allOf types.');
+            }
+            $type = $branchType;
+        }
+        if (!in_array($type, ['', 'object', 'array'], true)) {
+            return $this->scalarIntersection($type, [$schema, ...$parts], $path);
+        }
+
         $merged = [];
         foreach (array_values($schema->allOf) as $index => $branch) {
             $value = $this->value($branch, sprintf('%s.allOf[%d]', $path, $index));
@@ -271,6 +294,34 @@ final class ResponseExampleGenerator
         }
 
         return [...$merged, ...$this->properties($schema, $path)] ?: new stdClass();
+    }
+
+    /**
+     * @param list<Schema> $parts
+     */
+    private function scalarIntersection(string $type, array $parts, string $path): mixed
+    {
+        $constraints = ['type' => $type];
+        foreach ($parts as $part) {
+            foreach (['minimum', 'maximum', 'minLength', 'maxLength', 'format', 'pattern', 'enum', 'example', 'default', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as $key) {
+                if (!$this->isDefined($part->{$key})) {
+                    continue;
+                }
+                if (!array_key_exists($key, $constraints)) {
+                    $constraints[$key] = $part->{$key};
+                    continue;
+                }
+                if ($constraints[$key] !== $part->{$key}) {
+                    $constraints[$key] = match ($key) {
+                        'minimum', 'minLength' => max($constraints[$key], $part->{$key}),
+                        'maximum', 'maxLength' => min($constraints[$key], $part->{$key}),
+                        default => $this->invalid($path, sprintf('Conflicting allOf constraint "%s".', $key)),
+                    };
+                }
+            }
+        }
+
+        return $this->value(new Schema($constraints), $path);
     }
 
     /**
@@ -341,17 +392,20 @@ final class ResponseExampleGenerator
             $this->invalid($path, 'Array minItems is greater than maxItems.');
         }
 
+        if ($minimum !== null && $minimum > self::MAX_EXAMPLE_ITEMS) {
+            $this->invalid($path, 'Array minimum exceeds the example size limit.');
+        }
         $items = $this->isDefined($schema->items) ? $schema->items : null;
-        $cyclic = $items !== null && is_string($items->ref) && in_array($items->ref, $this->refStack, true);
+        if ($items === null) {
+            return $minimum === null || $minimum === 0 ? [] : range(1, $minimum);
+        }
+        $cyclic = is_string($items->ref) && in_array($items->ref, $this->refStack, true);
 
         $minimum ??= min($cyclic ? 0 : 1, $maximum ?? 1);
-        $maximum = min($maximum ?? ($minimum + self::DEFAULT_ITEMS_SPAN), $cyclic ? $minimum : PHP_INT_MAX);
+        $maximum = min($maximum ?? ($minimum + self::DEFAULT_ITEMS_SPAN), $cyclic ? $minimum : self::MAX_EXAMPLE_ITEMS);
         $count = $this->randomizer->getInt($minimum, $maximum);
         if ($count === 0) {
             return [];
-        }
-        if ($items === null) {
-            $this->invalid($path, 'Array schemas must define items.');
         }
 
         $unique = $this->isDefined($schema->uniqueItems) && $schema->uniqueItems === true;
