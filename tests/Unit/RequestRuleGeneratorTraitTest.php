@@ -914,10 +914,11 @@ class RequestRuleGeneratorTraitTest extends TestCase
 
         then:
         self::assertEquals([
-            'parent.code' => ['required_with:parent', 'string'],
+            'parent' => ['array'],
+            'parent.code' => ['required_unless:parent,null', 'string'],
             'parent.realName' => ['string'],
-            'parent.schemaCode' => ['required_with:parent', 'string', 'max:3'],
-            'parent.tags' => ['required_with:parent', 'array'],
+            'parent.schemaCode' => ['required_unless:parent,null', 'string', 'max:3'],
+            'parent.tags' => ['present_unless:parent,null', 'array'],
             'parent.tags.*' => ['integer'],
         ], $rules);
     }
@@ -1059,8 +1060,9 @@ class RequestRuleGeneratorTraitTest extends TestCase
 
         $expected = [
             'parent' => ['nullable', 'string', 'max:10'],
+            'nested' => ['array'],
             'nested.id' => [
-                'required_with:nested',
+                'required_unless:nested,null',
                 'integer',
                 'min:1',
             ],
@@ -1094,8 +1096,9 @@ class RequestRuleGeneratorTraitTest extends TestCase
         };
 
         $expected = [
+            'nested' => ['array'],
             'nested.extended' => [
-                'required_with:nested',
+                'required_unless:nested,null',
                 'string',
                 'max:5',
                 'min:3',

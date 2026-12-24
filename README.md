@@ -220,6 +220,16 @@ validation rules. Applying both `Property` and `Schema` (or multiple `Schema`
 attributes) to the same PHP property also raises this exception when they
 generate the same rule key.
 
+Public properties typed as a class with `#[Schema]` are validated recursively.
+Use a plain DTO or a FormRequest that can be constructed without arguments.
+List the parent input name in the outer schema's `required` array to require
+its presence. A nullable PHP type permits an explicit null. Missing or null
+parents skip child requirements, while an empty object must still contain
+its required fields. Use a scalar `Property` with `enum: State::class` for
+a backed enum. Fields without a validation rule use their defaults even
+when the client submits a value. Circular class references raise
+`InvalidOpenApiDefinitionException`.
+
 #### Custom Attributes Extending `Property`
 
 Attribute classes that extend `OpenApi\Attributes\Property` are resolved as
