@@ -3,7 +3,9 @@ declare(strict_types=1);
 
 namespace Litalico\EgR2\Console\Commands;
 
+use BackedEnum;
 use Illuminate\Console\Command;
+use Illuminate\Contracts\Routing\UrlRoutable;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Route;
 use Litalico\EgR2\Services\NameSpaceFindService;
@@ -17,6 +19,7 @@ use ReflectionAttribute;
 use ReflectionClass;
 use ReflectionException;
 use ReflectionMethod;
+use ReflectionNamedType;
 use RuntimeException;
 use function array_fill;
 use function array_filter;
@@ -141,7 +144,7 @@ class GenerateRoute extends Command
     /** @param list<class-string> $controllers */
     private function generateRoutes(array $controllers): string
     {
-        // Laravel also registers HEAD for GET, so explicit HEAD must win last.
+        // The compiled matcher takes the first match, including implicit HEAD on GET.
         $batches = [[], []];
         foreach ($controllers as $controller) {
             foreach ((new ReflectionClass($controller))->getMethods() as $method) {
@@ -149,17 +152,26 @@ class GenerateRoute extends Command
                     $operation = $attribute->newInstance();
                     $action = $method->getName();
                     $middlewares = $this->resolveOperationMiddlewares($operation, $operation->path, $action);
-                    $batch = $operation->method === 'head' ? 1 : 0;
+                    $batch = $operation->method === 'head' ? 0 : 1;
                     $batches[$batch][$controller][] = $this->convertOperation($operation, $method, $middlewares);
                 }
             }
         }
 
-        $bodies = '';
-        foreach ($batches as $batch) {
+        $bodies = $batches[0] === [] ? '' : '$heads = [];' . "\n";
+        foreach ($batches as $index => $batch) {
             foreach ($batch as $controller => $operations) {
-                $bodies .= $this->controllerGroup($controller, implode('', $operations));
+                $closure = new Closure();
+                if ($index === 0) {
+                    $closure->addUse('heads')->setReference();
+                }
+                $closure->setBody(implode('', $operations));
+                $bodies .= $this->controllerGroup($controller, $closure);
             }
+        }
+        // Restore the uncached HEAD lookup without changing the compilation order.
+        if ($batches[0] !== []) {
+            $bodies .= 'foreach ($heads as $head) { Route::getRoutes()->add($head); }' . "\n";
         }
 
         return $bodies;
@@ -168,10 +180,8 @@ class GenerateRoute extends Command
     /**
      * @param class-string $controller The fully qualified class name of the controller.
      */
-    private function controllerGroup(string $controller, string $bodies): Literal
+    private function controllerGroup(string $controller, Closure $closure): Literal
     {
-        $closure = new Closure();
-        $closure->setBody($bodies);
         $printClosure = (new PsrPrinter)->printClosure($closure);
         // ? is the target of replacement, so escape
         $printClosure = str_replace('?', '\?', $printClosure);
@@ -189,17 +199,25 @@ class GenerateRoute extends Command
     {
         $action = $method->getName();
         $path = $operation->path;
-        if (($operation->x['OptionalPathParameter'] ?? false) === true) {
-            $optional = [];
+        if (($operation->x['OptionalPathParameter'] ?? false) === true && str_contains($path, '{')) {
+            $arguments = [];
             foreach ($method->getParameters() as $parameter) {
-                if (!$parameter->isOptional()) {
+                $type = $parameter->getType();
+                if ($type instanceof ReflectionNamedType && !$type->isBuiltin()
+                    && !is_a($type->getName(), UrlRoutable::class, true)
+                    && !is_a($type->getName(), BackedEnum::class, true)) {
                     continue;
                 }
-                $optional['{' . $parameter->getName() . '}'] = '{' . $parameter->getName() . '\?}';
+                $arguments[] = $parameter;
             }
-            $segments = explode('/', $path);
-            for ($i = count($segments) - 1; $i >= 0 && array_key_exists($segments[$i], $optional); --$i) {
-                $segments[$i] = $optional[$segments[$i]];
+            $segments = explode('/', rtrim($path, '/'));
+            $position = substr_count($path, '{') - 1;
+            for ($i = count($segments) - 1; $i >= 0; --$i, --$position) {
+                if (!array_key_exists($position, $arguments) || !$arguments[$position]->isOptional()
+                    || !preg_match('/^\{([^{}]+)\}$/', $segments[$i], $matches)) {
+                    break;
+                }
+                $segments[$i] = '{' . $matches[1] . '\?}';
             }
             $path = implode('/', $segments);
         }
@@ -210,7 +228,8 @@ class GenerateRoute extends Command
             : $operation->operationId;
 
         $literal = match ($operation->method) {
-            'head', 'trace', 'query' => "Route::match(['" . strtoupper($operation->method) . "'],?,?)->name(?)",
+            'head' => '$heads[] = Route::match([\'HEAD\'],?,?)->name(?)',
+            'trace', 'query' => "Route::match(['" . strtoupper($operation->method) . "'],?,?)->name(?)",
             default => "Route::{$operation->method}(?,?)->name(?)",
         };
         $arguments = [$path, $action, $operationId];

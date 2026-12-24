@@ -24,6 +24,9 @@ class GenerateRouteIntegrationTest extends TestCase
         $this->get('/items/s1/i1')->assertContent('s1:i1:');
         $this->get('/items/s1')->assertContent('s1::');
         $this->get('/items')->assertNotFound();
+        $this->get('/shops/s1/i1')->assertContent('GET:s1:i1');
+        $this->get('/shops/s1')->assertContent('GET:s1:');
+        $this->get('/shops')->assertNotFound();
         self::assertSame('archive/{year}/summary', app('router')->getRoutes()->match(Request::create('/archive/2026/summary'))->uri());
     }
 
@@ -32,9 +35,12 @@ class GenerateRouteIntegrationTest extends TestCase
     {
         $this->loadRoutes([VerbController::class]);
         $routes = app('router')->getRoutes();
-        foreach (['GET' => 'get', 'HEAD' => 'head'] as $verb => $action) {
-            self::assertSame($action.'A', $routes->match(Request::create('/a', $verb))->getActionMethod());
-            self::assertSame($action.'B', $routes->match(Request::create('/b', $verb))->getActionMethod());
+        foreach ([$routes, $routes->toCompiledRouteCollection(app('router'), $this->app)] as $collection) {
+            foreach (['GET' => 'get', 'HEAD' => 'head'] as $verb => $action) {
+                self::assertSame($action.'A', $collection->match(Request::create('/a', $verb))->getActionMethod());
+                self::assertSame($action.'B', $collection->match(Request::create('/b', $verb))->getActionMethod());
+            }
+            self::assertSame('implicit', $collection->match(Request::create('/implicit', 'HEAD'))->getActionMethod());
         }
         self::assertSame('trace', $routes->match(Request::create('/a', 'TRACE'))->getActionMethod());
     }

@@ -8,6 +8,11 @@ use OpenApi\Attributes as OA;
 
 class VerbController
 {
+    #[OA\Get(path: '/implicit')]
+    public function implicit(): void
+    {
+    }
+
     #[OA\Head(path: '/a')]
     public function headA(): void
     {
