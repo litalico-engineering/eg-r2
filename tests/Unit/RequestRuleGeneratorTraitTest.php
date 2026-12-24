@@ -308,6 +308,24 @@ class RequestRuleGeneratorTraitTest extends TestCase
         self::assertEquals($expected, $actual);
     }
 
+    #[Test]
+    public function booleanRulesAcceptTextAndPreserveNumericDependentValidation(): void
+    {
+        $request = new FullAccessWrapper(new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+        });
+
+        $rules = $request->convertRule(new Property('key', type: 'boolean'));
+        $rules['reason'] = ['required_if:key,true'];
+
+        self::assertSame(['reason'], Validator::make(['key' => 'true'], $rules)->errors()->keys());
+        self::assertTrue(Validator::make(['key' => 'false'], $rules)->passes());
+        self::assertSame(['key'], Validator::make(['key' => 'maybe'], $rules)->errors()->keys());
+        self::assertSame(['reason'], Validator::make(['key' => '1'], $rules)->errors()->keys());
+        self::assertTrue(Validator::make(['key' => '0'], $rules)->passes());
+    }
+
     /**
      * @return array
      */
@@ -317,7 +335,7 @@ class RequestRuleGeneratorTraitTest extends TestCase
             'nullable-true' => [new Property('key', nullable: true), ['key' => ['nullable']]],
             'nullable-false' => [new Property('key', nullable: false), ['key' => []]],
             'nullable-type-array|string' => [new Property('key', type: ['string', 'null']), ['key' => ['nullable', 'string']]],
-            'nullable-type-array|integer' => [new Property('key', type: ['null', 'integer']), ['key' => ['nullable', new Integer(), 'integer']]],
+            'nullable-type-array|integer' => [new Property('key', type: ['null', 'integer']), ['key' => ['nullable', 'integer']]],
             'nullable-type-array|array' => [new Property('key', type: ['array', 'null']), ['key' => ['nullable', 'array']]],
             'nullable-type-array|object' => [new Property('key', type: ['object', 'null']), ['key' => ['nullable', 'array']]],
             'type-array null with enum excluding null' => [new Property('key', type: ['string', 'null'], enum: ['a', 'b']), ['key' => ['string', Rule::in(['a', 'b'])]]],
@@ -325,13 +343,12 @@ class RequestRuleGeneratorTraitTest extends TestCase
             'type-array without null' => [new Property('key', type: ['string']), ['key' => ['string']]],
             'string' => [new Property('key', type: 'string'), ['key' => ['string']]],
             'number' => [new Property('key', type: 'number'), ['key' => ['numeric']]],
-            'integer' => [new Property('key', type: 'integer'), ['key' => [new Integer(), 'integer']]],
+            'integer' => [new Property('key', type: 'integer'), ['key' => ['integer']]],
             'validation-class' => [new Property('key', nullable: true, x: ['validation' => Integer::class]), ['key' => ['nullable', new Integer()]]],
             'validation-non-class' => [new Property('key', nullable: true, x: ['validation' => 'distinct']), ['key' => ['nullable', 'distinct']]],
             'validation-array|only non-class' => [new Property('key', nullable: true, x: ['validation' => ['distinct']]), ['key' => ['nullable', 'distinct']]],
             'validation-array|only class' => [new Property('key', nullable: true, x: ['validation' => [Integer::class]]), ['key' => ['nullable', new Integer()]]],
             'validation-array|non-class and class' => [new Property('key', nullable: true, x: ['validation' => ['distinct', Integer::class]]), ['key' => ['nullable', 'distinct', new Integer()]]],
-            'boolean' => [new Property('key', type: 'boolean'), ['key' => ['boolean']]],
             'array' => [new Property('key', type: 'array'), ['key' => ['array']]],
             'object' => [new Property('key', type: 'object'), ['key' => ['array']]],
             'enum' => [new Property('key', enum: [1, 2, 3]), ['key' => [Rule::in([1, 2,3])]]],
@@ -394,7 +411,7 @@ class RequestRuleGeneratorTraitTest extends TestCase
             'test.key3' => ['required_with:test', 'string'],
             'test.key4' => ['string'],
             'test.key5' => ['required_with:test', 'array'],
-            'test.key5.*.nestKey1' => ['required_with:test.key5.*', new Integer(), 'integer'],
+            'test.key5.*.nestKey1' => ['required_with:test.key5.*', 'integer'],
             'test' => ['array'],
         ];
 
@@ -849,7 +866,7 @@ class RequestRuleGeneratorTraitTest extends TestCase
         $rules = $request->rules();
 
         then:
-        self::assertEquals(['ids' => ['array'], 'ids.*' => [new Integer(), 'integer']], $rules);
+        self::assertEquals(['ids' => ['array'], 'ids.*' => ['integer']], $rules);
     }
 
     #[Test]
@@ -901,7 +918,7 @@ class RequestRuleGeneratorTraitTest extends TestCase
             'parent.realName' => ['string'],
             'parent.schemaCode' => ['required_with:parent', 'string', 'max:3'],
             'parent.tags' => ['required_with:parent', 'array'],
-            'parent.tags.*' => [new Integer(), 'integer'],
+            'parent.tags.*' => ['integer'],
         ], $rules);
     }
 
@@ -972,7 +989,6 @@ class RequestRuleGeneratorTraitTest extends TestCase
                 'min:1',
             ],
             'parent.*.key.*' => [
-                new Integer(),
                 'integer',
                 'max:12',
                 'min:9',
@@ -996,16 +1012,16 @@ class RequestRuleGeneratorTraitTest extends TestCase
         $class = new ForClassSchemaAndPropertyTest();
         $expected = [
             'key1' => ['required', 'string'],
-            'key2' => [new Integer(), 'integer'],
+            'key2' => ['integer'],
             'key3' => ['required', 'string'],
             'key4' => ['present', 'array', 'max:2', 'min:1'],
-            'key4.*.nestKey1' => ['required_with:key4.*', new Integer(), 'integer'],
+            'key4.*.nestKey1' => ['required_with:key4.*', 'integer'],
             'key5' => ['present', 'array'],
             'key5.key5-1' => ['string'],
             'key6' => ['nullable', 'array','max:5','min:0'],
             'key6.*' => ['string', new Enum(Status::class)],
             'key7' => ['present', 'array'],
-            'key7.*' => [new Integer(), 'integer', 'max:10', 'min:0'],
+            'key7.*' => ['integer', 'max:10', 'min:0'],
         ];
 
         when:
@@ -1045,7 +1061,6 @@ class RequestRuleGeneratorTraitTest extends TestCase
             'parent' => ['nullable', 'string', 'max:10'],
             'nested.id' => [
                 'required_with:nested',
-                new Integer(),
                 'integer',
                 'min:1',
             ],
