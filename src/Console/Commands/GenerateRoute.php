@@ -51,11 +51,6 @@ class GenerateRoute extends Command
     protected $description = 'Generate routing file from OpenAPI specifications.';
 
     /**
-     * @var resource Temporary file pointer
-     */
-    private $fp;
-
-    /**
      * Create a new command instance.
      *
      * @param NameSpaceFindService $nameSpaceFindService
@@ -63,11 +58,6 @@ class GenerateRoute extends Command
     public function __construct(private readonly NameSpaceFindService $nameSpaceFindService)
     {
         parent::__construct();
-        $fp = tmpfile();
-        if ($fp === false) {
-            throw new RuntimeException('Creation of temporary file failed.');
-        }
-        $this->fp = $fp;
     }
 
     /**
@@ -83,7 +73,7 @@ class GenerateRoute extends Command
         $file->setStrictTypes();
         $file->addUse(Route::class);
 
-        fwrite($this->fp, (string)$file);
+        $output = (string) $file;
 
         $namespaces = config('eg_r2.namespaces', []);
         if (is_array($namespaces) === false) {
@@ -105,7 +95,7 @@ class GenerateRoute extends Command
             }
             $controllers = $this->nameSpaceFindService->getClassesOfNameSpace($namespaceName);
             // Ensure Route::as() prefix composes hierarchical names with ->name().
-            $group = $this->normalizeRouteNameGroup($group);
+            $group = is_string($group) ? $this->normalizeRouteNameGroup($group) : '';
 
             $closure = new Closure();
             $bodies = '';
@@ -119,18 +109,10 @@ class GenerateRoute extends Command
             $printClosure = (new PsrPrinter)->printClosure($closure);
             $literal = new Literal("Route::as(?)->group({$printClosure});\n", [$group]);
 
-            fwrite($this->fp, (string) $literal);
+            $output .= $literal;
         }
 
-        $metaData = stream_get_meta_data($this->fp);
-        if (isset($metaData['uri']) === false) {
-            throw new RuntimeException('Failed to get uri.');
-        }
-        // Copy to root file
-        File::copy($metaData['uri'], $this->getRoutePath());
-
-        // Delete temporary files
-        fclose($this->fp);
+        File::replace($this->getRoutePath(), $output);
 
         return self::SUCCESS;
     }
