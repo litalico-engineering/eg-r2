@@ -92,19 +92,30 @@ final class ResponseExampleGenerator
      *
      * @param class-string $class
      */
-    public function generateForClass(string $class): mixed
+    public function generateForClass(string $class, ?string $schemaName = null): mixed
     {
         $class = ltrim($class, '\\');
         $schemas = $this->isDefined($this->openApi->components) && $this->isDefined($this->openApi->components->schemas)
             ? $this->openApi->components->schemas
             : [];
+        $match = null;
         foreach ($schemas as $schema) {
             /** @var Context|null $context `_context` is nullable on swagger-php 4/5 and non-nullable on 6. */
             $context = $schema->_context;
-            $name = $context?->fullyQualifiedName($context->class);
-            if (ltrim((string) $name, '\\') === $class) {
-                return $this->generate($schema);
+            $name = $context?->fullyQualifiedName($context->class ?? $context->enum ?? $context->interface ?? $context->trait);
+            if (ltrim((string) $name, '\\') !== $class || ($schemaName !== null && $schema->schema !== $schemaName)) {
+                continue;
             }
+            if ($match !== null) {
+                $this->invalid('$', sprintf('Multiple schemas declared on "%s". Specify a schema name.', $class));
+            }
+            $match = $schema;
+        }
+        if ($match !== null) {
+            return $this->generate($match);
+        }
+        if ($schemaName !== null) {
+            $this->invalid('$', sprintf('Schema "%s" is not declared on "%s".', $schemaName, $class));
         }
 
         throw new InvalidOpenApiDefinitionException([sprintf('$: No component schema is declared on class "%s".', $class)]);

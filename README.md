@@ -390,6 +390,8 @@ $json = json_encode($generator->generateForClass(FacilityResponse::class), JSON_
 $example = $generator->generate($schema);
 ```
 
+When a class declares multiple schemas, pass the component name as the second argument to `generateForClass()` to avoid an ambiguity error.
+
 For each schema the value is resolved in this order: `example`, a matching custom rule, a random `enum` value, `default`, then a random value for its type.
 Random values honor `minimum`, `maximum`, exclusive bounds, and `multipleOf`, `minLength`, `maxLength`, and supported `pattern` syntax (ASCII only), and `minItems`, `maxItems`, and `uniqueItems`.
 `date`, `date-time`, `email`, and `uuid` formats produce valid values.

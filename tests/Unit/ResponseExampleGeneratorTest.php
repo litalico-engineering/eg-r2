@@ -23,8 +23,10 @@ use Psr\Log\NullLogger;
 use Random\Engine\Mt19937;
 use Random\Randomizer;
 use Tests\Fixtures\Responses\AdminResponse;
+use Tests\Fixtures\Responses\DeclaredEnum;
 use Tests\Fixtures\Responses\FacilityResponse;
 use Tests\Fixtures\Responses\OwnerResponse;
+use Tests\Fixtures\Responses\TwoSchemas;
 use Tests\TestCase;
 use function array_unique;
 use function count;
@@ -45,6 +47,18 @@ class ResponseExampleGeneratorTest extends TestCase
         $openApi = (new Generator(new NullLogger()))->generate([__DIR__ . '/../Fixtures/Responses'], validate: false);
         self::assertInstanceOf(OpenApi::class, $openApi);
         self::$openApi = $openApi;
+    }
+
+    #[Test]
+    public function classLookupSupportsEnumsAndNamedSchemas(): void
+    {
+        $generator = new ResponseExampleGenerator(self::$openApi, []);
+        self::assertSame('active', $generator->generateForClass(DeclaredEnum::class));
+        self::assertSame('a', $generator->generateForClass(TwoSchemas::class, 'TwoA'));
+        self::assertSame('b', $generator->generateForClass(TwoSchemas::class, 'TwoB'));
+
+        $this->expectException(InvalidOpenApiDefinitionException::class);
+        $generator->generateForClass(TwoSchemas::class);
     }
 
     #[Test]
