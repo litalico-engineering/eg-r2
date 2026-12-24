@@ -7,12 +7,18 @@ namespace Tests\Unit;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\Rules\Email;
+use Illuminate\Validation\Rules\Password;
+use Litalico\EgR2\Exceptions\InvalidOpenApiDefinitionException;
 use Litalico\EgR2\Http\Requests\FormRequestPropertyHandlerTrait;
 use Litalico\EgR2\Http\Requests\RequestRuleGeneratorTrait;
+use Litalico\EgR2\Rules\Integer;
 use OpenApi\Attributes\AdditionalProperties;
 use OpenApi\Attributes\Property;
 use OpenApi\Attributes\Schema;
 use PHPUnit\Framework\Attributes\Test;
+use Tests\Fixtures\Requests\RejectBad;
+use Tests\Fixtures\Requests\RequiredBaseRequest;
 use Tests\TestCase;
 
 final class RequestRegressionTest extends TestCase
@@ -133,5 +139,57 @@ final class RequestRegressionTest extends TestCase
         self::assertTrue(Validator::make(['fraction' => '1/2', 'mixed' => 'a/b/c', 'custom' => 'X/y'], $rules)->passes());
         self::assertFalse(Validator::make(['fraction' => '1-2'], $rules)->passes());
         self::assertFalse(Validator::make(['custom' => 'a/b'], $rules)->passes());
+    }
+    #[Test]
+    public function requiredFieldsCombineAncestorsTraitsAndChild(): void
+    {
+        $form = new #[Schema(required: ['child'])] class extends RequiredBaseRequest
+        {
+            #[Property(type: 'string')]
+            public string $child;
+        };
+        $errors = Validator::make([], $form->rules())->errors();
+        self::assertEqualsCanonicalizing(['base', 'shared', 'child'], $errors->keys());
+    }
+    #[Test]
+    public function customRulesRunAlongsideLaravelStrings(): void
+    {
+        $form = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[Property(type: 'string', x: ['validation' => Email::class])]
+            public string $mail;
+
+            #[Property(x: ['validation' => [RejectBad::class, 'min:2']])]
+            public string $value;
+
+            #[Property(x: ['validation' => Integer::class])]
+            public int $count;
+        };
+        $rules = $form->rules();
+        self::assertTrue(Validator::make(['mail' => 'a@example.com', 'value' => 'good', 'count' => 1], $rules)->passes());
+        $bad = Validator::make(['mail' => 'x', 'value' => 'bad', 'count' => '1'], $rules);
+        self::assertSame(['mail', 'value', 'count'], $bad->errors()->keys());
+        self::assertFalse(Validator::make(['value' => 'x'], $rules)->passes());
+    }
+
+    #[Test]
+    public function invalidRuleDefinitionsIdentifyTheClass(): void
+    {
+        $form = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait {
+                convertRule as public;
+            }
+        };
+        foreach ([FormRequest::class, Password::class, 'Missing\\Rule'] as $class) {
+            try {
+                $form->convertRule(new Property('x', x: ['validation' => $class]));
+                self::fail("Accepted {$class}");
+            } catch (InvalidOpenApiDefinitionException $exception) {
+                self::assertStringContainsString($class, $exception->getMessages()[0]);
+            }
+        }
     }
 }
