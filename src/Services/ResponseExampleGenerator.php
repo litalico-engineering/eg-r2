@@ -201,15 +201,15 @@ final class ResponseExampleGenerator
 
         $branch = $branches[$index];
         $value = $this->value($branch, sprintf('%s.%s[%d]', $path, $composition, $index));
-        if (!$this->isDefined($schema->properties) && !$this->isDefined($schema->discriminator)) {
+        if ($value === null || (!$this->isDefined($schema->properties) && !$this->isDefined($schema->discriminator))) {
             return $value;
         }
         if (!$value instanceof stdClass && (!is_array($value) || array_is_list($value))) {
             $this->invalid($path, sprintf('%s branch must generate an object.', $composition));
         }
 
-        $fields = array_replace((array) $value, $this->properties($schema, $path));
-        if ($this->isDefined($schema->discriminator)) {
+        $fields = $this->properties($schema, $path, (array) $value);
+        if ($this->isDefined($schema->discriminator) && $this->isDefined($branch->ref)) {
             $this->applyDiscriminator($schema, $branch, $fields, $path);
         }
 
@@ -487,36 +487,55 @@ final class ResponseExampleGenerator
         return array_is_list($properties) ? (object) $properties : $properties;
     }
 
-    private function writeOnly(Schema $property, string $path): bool
+    /** @param array<string, true> $seen */
+    private function writeOnly(Schema $property, string $path, array $seen = []): bool
     {
-        $seen = [];
-        while ($property->writeOnly !== true) {
-            $ref = $property->ref;
-            if (!$this->isDefined($ref) || !is_string($ref) || array_key_exists($ref, $seen)) {
-                return false;
+        if ($property->writeOnly === true) {
+            return true;
+        }
+        if ($this->isDefined($property->allOf)) {
+            foreach ($property->allOf as $branch) {
+                if ($this->writeOnly($branch, $path, $seen)) {
+                    return true;
+                }
             }
-            $seen[$ref] = true;
-            $property = $this->target($ref, $path);
+        }
+        $ref = $property->ref;
+        if (!$this->isDefined($ref) || !is_string($ref) || array_key_exists($ref, $seen)) {
+            return false;
+        }
+        $seen[$ref] = true;
+
+        try {
+            $target = $this->target($ref, $path);
+        } catch (InvalidOpenApiDefinitionException) {
+            // value() reports unresolved references unless an explicit override supplies the value.
+            return false;
         }
 
-        return true;
+        return $this->writeOnly($target, $path, $seen);
     }
 
     /**
-     * @return array<string, mixed>
+     * @param array<mixed> $example
+     * @return array<mixed>
      */
-    private function properties(Schema $schema, string $path): array
+    private function properties(Schema $schema, string $path, array $example = []): array
     {
         if (!$this->isDefined($schema->properties)) {
-            return [];
+            return $example;
         }
 
-        $example = [];
         foreach ($schema->properties as $property) {
             if (!$this->isDefined($property->property) || $property->property === '') {
                 $this->invalid($path, 'Object properties must define a property name.');
             }
             if ($this->writeOnly($property, $path . '.' . $property->property)) {
+                unset($example[$property->property]);
+
+                continue;
+            }
+            if (array_key_exists($property->property, $example) && !$this->isDefined($property->example)) {
                 continue;
             }
             $example[$property->property] = $this->value($property, $path . '.' . $property->property);
@@ -900,7 +919,10 @@ final class ResponseExampleGenerator
             default => '@b.c',
         };
 
-        return $this->randomString(max(1, $minimum - strlen($domain)), min(64, $maximum - strlen($domain))) . $domain;
+        $low = max(1, $minimum - strlen($domain));
+        $high = min(64, $maximum - strlen($domain));
+
+        return $this->bytesFromString('abcdefghijklmnopqrstuvwxyz', $this->randomizer->getInt($low, max($low, $high))) . $domain;
     }
 
     private function randomString(int $minimum, int $maximum): string
