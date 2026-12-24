@@ -41,6 +41,38 @@ class ResponseExampleGeneratorTest extends TestCase
 {
     private static OpenApi $openApi;
 
+    #[Test]
+    public function nestedScalarBoundsApplyTogether(): void
+    {
+        foreach (range(0, 19) as $seed) {
+            $generator = new ResponseExampleGenerator(self::$openApi, [], new Randomizer(new Mt19937($seed)));
+            self::assertSame(3, $generator->generate(new SchemaAttribute(allOf: [
+                new SchemaAttribute(type: 'integer', maximum: 3),
+                new SchemaAttribute(allOf: [new SchemaAttribute(minimum: 3)]),
+            ])));
+        }
+    }
+
+    #[Test]
+    public function compatibleScalarBranchesIntersect(): void
+    {
+        $generator = new ResponseExampleGenerator(self::$openApi, []);
+        self::assertSame(3, $generator->generate(new SchemaAttribute(allOf: [
+            new SchemaAttribute(type: 'number', minimum: 2, exclusiveMinimum: true),
+            new SchemaAttribute(type: 'integer', minimum: 3, maximum: 3),
+        ])));
+    }
+
+    #[Test]
+    public function overlappingScalarEnumsIntersect(): void
+    {
+        $generator = new ResponseExampleGenerator(self::$openApi, []);
+        self::assertSame('b', $generator->generate(new SchemaAttribute(allOf: [
+            new SchemaAttribute(type: 'string', enum: ['a', 'b']),
+            new SchemaAttribute(enum: ['b', 'c']),
+        ])));
+    }
+
     public static function setUpBeforeClass(): void
     {
         parent::setUpBeforeClass();
@@ -59,6 +91,23 @@ class ResponseExampleGeneratorTest extends TestCase
 
         $this->expectException(InvalidOpenApiDefinitionException::class);
         $generator->generateForClass(TwoSchemas::class);
+    }
+
+    #[Test]
+    public function unconstrainedArraysAndScalarIntersections(): void
+    {
+        $generator = new ResponseExampleGenerator(self::$openApi, []);
+        self::assertSame([], $generator->generate(new SchemaAttribute(type: 'array')));
+        self::assertCount(2, $generator->generate(new SchemaAttribute(type: 'array', minItems: 2)));
+        self::assertSame(['plan' => 'a'], $generator->generate(new SchemaAttribute(properties: [
+            new Property(property: 'plan', nullable: true, allOf: [new SchemaAttribute(ref: '#/components/schemas/TwoA')]),
+        ])));
+        self::assertSame(3, $generator->generate(new SchemaAttribute(allOf: [
+            new SchemaAttribute(type: 'integer', minimum: 3),
+            new SchemaAttribute(type: 'integer', maximum: 3),
+        ])));
+        $this->expectException(InvalidOpenApiDefinitionException::class);
+        $generator->generate(new SchemaAttribute(allOf: [new SchemaAttribute(type: 'string'), new SchemaAttribute(type: 'integer')]));
     }
 
     #[Test]
@@ -111,7 +160,11 @@ class ResponseExampleGeneratorTest extends TestCase
      */
     public static function emailLengthBounds(): iterable
     {
-        yield 'shortest possible address' => [13, 13];
+        yield 'five characters' => [5, 5];
+        yield 'short domain' => [1, 6];
+        yield 'eight characters' => [8, 8];
+        yield 'twelve characters' => [12, 12];
+        yield 'shortest example.com address' => [13, 13];
         yield 'exact length' => [15, 15];
         yield 'long exact length' => [30, 30];
         yield 'minimum below the domain length' => [1, 19];
@@ -130,7 +183,9 @@ class ResponseExampleGeneratorTest extends TestCase
 
         self::assertIsString($email);
         self::assertNotFalse(filter_var($email, FILTER_VALIDATE_EMAIL), $email);
-        self::assertStringEndsWith('@example.com', $email);
+        if ($maxLength === null || $maxLength >= 13) {
+            self::assertStringEndsWith('@example.com', $email);
+        }
         self::assertGreaterThanOrEqual($minLength, strlen($email));
         self::assertLessThanOrEqual($maxLength ?? PHP_INT_MAX, strlen($email));
     }
@@ -194,6 +249,12 @@ class ResponseExampleGeneratorTest extends TestCase
      */
     public static function objectSchemasWithoutProperties(): iterable
     {
+        yield 'empty schema' => [new SchemaAttribute(), '{}'];
+        yield 'description only' => [new SchemaAttribute(description: 'x'), '{}'];
+        yield 'constraint only branch' => [new SchemaAttribute(allOf: [
+            new SchemaAttribute(properties: [new Property(property: 'a', example: 1)]),
+            new SchemaAttribute(required: ['a']),
+        ]), '{"a":1}'];
         yield 'bare object' => [new SchemaAttribute(type: 'object'), '{}'];
         yield 'additionalProperties map' => [new SchemaAttribute(type: 'object', additionalProperties: new AdditionalProperties(type: 'string')), '{}'];
         yield 'only writeOnly properties' => [new SchemaAttribute(properties: [new Property(property: 'secret', type: 'string', writeOnly: true)]), '{}'];
@@ -235,6 +296,10 @@ class ResponseExampleGeneratorTest extends TestCase
      */
     public static function exactIntegerBounds(): iterable
     {
+        yield 'only lower limit' => [new SchemaAttribute(type: 'integer', minimum: PHP_INT_MAX), PHP_INT_MAX];
+        yield 'only upper limit' => [new SchemaAttribute(type: 'integer', maximum: PHP_INT_MIN), PHP_INT_MIN];
+        yield 'fractional boolean minimum' => [new SchemaAttribute(type: 'integer', minimum: 2.5, exclusiveMinimum: true, maximum: 3.5), 3];
+        yield 'fractional boolean maximum' => [new SchemaAttribute(type: 'integer', minimum: -3.5, maximum: -2.5, exclusiveMaximum: true), -3];
         yield 'PHP_INT_MAX' => [new SchemaAttribute(type: 'integer', maximum: PHP_INT_MAX, minimum: PHP_INT_MAX), PHP_INT_MAX];
         yield 'PHP_INT_MIN' => [new SchemaAttribute(type: 'integer', maximum: PHP_INT_MIN, minimum: PHP_INT_MIN), PHP_INT_MIN];
         // OAS 3.1 numeric exclusive bounds on integers round inward.
@@ -295,6 +360,7 @@ class ResponseExampleGeneratorTest extends TestCase
         yield 'open range' => ['^\d{3,}$', 10, null];
         yield 'optional and star' => ['^a?b*c$', null, null];
         yield 'escaped literal and word class' => ['^\w{2}\.[A-F0-9-]{1,4}$', null, 6];
+        yield 'literal dollar' => ['^price\$', 6, 6];
         yield 'unanchored' => ['x[0-9]', null, null];
     }
 
@@ -323,6 +389,10 @@ class ResponseExampleGeneratorTest extends TestCase
     {
         $string = static fn (string $pattern, ?int $minLength = null, ?int $maxLength = null): Closure => static fn (ResponseExampleGenerator $generator): mixed => $generator->generate(new SchemaAttribute(type: 'string', pattern: $pattern, minLength: $minLength, maxLength: $maxLength));
 
+        yield 'unrepresentable example size' => [
+            static fn (ResponseExampleGenerator $generator): mixed => $generator->generate(new SchemaAttribute(type: 'array', minItems: PHP_INT_MAX)),
+            '$: Array minimum exceeds the example size limit.',
+        ];
         yield 'minItems above maxItems' => [
             static fn (ResponseExampleGenerator $generator): mixed => $generator->generate(new SchemaAttribute(properties: [
                 new Property(property: 'items', type: 'array', minItems: 3, maxItems: 1, items: new Items(type: 'string')),

@@ -17,6 +17,7 @@ use Random\Randomizer;
 use stdClass;
 use UnitEnum;
 use function abs;
+use function array_filter;
 use function array_is_list;
 use function array_key_exists;
 use function array_pop;
@@ -44,6 +45,7 @@ use function preg_match;
 use function preg_match_all;
 use function range;
 use function round;
+use function rtrim;
 use function serialize;
 use function sprintf;
 use function str_contains;
@@ -60,6 +62,7 @@ use function substr;
  */
 final class ResponseExampleGenerator
 {
+    private const MAX_EXAMPLE_ITEMS = 10_000;
     private const DEFAULT_ITEMS_SPAN = 2;
     private const DEFAULT_LENGTH_SPAN = 8;
     private const DEFAULT_NUMBER_SPAN = 1000;
@@ -172,6 +175,7 @@ final class ResponseExampleGenerator
         $type = $this->resolveType($schema);
 
         return match ($type) {
+            '' => new stdClass(),
             'object' => $this->properties($schema, $path) ?: new stdClass(),
             'array' => $this->arrayValue($schema, $path),
             'string' => $this->stringValue($schema, $path),
@@ -236,6 +240,16 @@ final class ResponseExampleGenerator
             $this->invalid($path, sprintf('Recursive $ref "%s" cannot be resolved without a nullable or empty-array escape.', $ref));
         }
 
+        $target = $this->target($ref, $path);
+        $this->refStack[] = $ref;
+        $value = $this->value($target, $path);
+        array_pop($this->refStack);
+
+        return $value;
+    }
+
+    private function target(string $ref, string $path): Schema
+    {
         try {
             $target = $this->openApi->ref($ref);
         } catch (OpenApiException $exception) {
@@ -245,18 +259,65 @@ final class ResponseExampleGenerator
             $this->invalid($path, sprintf('$ref "%s" does not resolve to a schema.', $ref));
         }
 
-        $this->refStack[] = $ref;
-        $value = $this->value($target, $path);
-        array_pop($this->refStack);
-
-        return $value;
+        return $target;
     }
 
     /**
-     * @return array<mixed>|stdClass
+     * @param array<string, true> $seen
+     * @return list<Schema>
      */
-    private function allOf(Schema $schema, string $path): array|stdClass
+    private function intersectionParts(Schema $schema, string $path, array $seen = []): array
     {
+        $parts = [$schema];
+        if (is_string($schema->ref) && $this->isDefined($schema->ref)) {
+            if (array_key_exists($schema->ref, $seen)) {
+                $this->invalid($path, 'Recursive $ref in allOf.');
+            }
+            $seen[$schema->ref] = true;
+            $parts = [...$parts, ...$this->intersectionParts($this->target($schema->ref, $path), $path, $seen)];
+        }
+        if ($this->isDefined($schema->allOf)) {
+            foreach ($schema->allOf as $branch) {
+                $parts = [...$parts, ...$this->intersectionParts($branch, $path, $seen)];
+            }
+        }
+
+        return $parts;
+    }
+
+    private function scalarSchema(Schema $schema, string $path): ?Schema
+    {
+        $type = '';
+        $parts = $this->intersectionParts($schema, $path);
+        foreach ($parts as $part) {
+            $branchType = $this->resolveType($part);
+            if ($branchType === '') {
+                continue;
+            }
+            if (in_array($type, ['integer', 'number'], true) && in_array($branchType, ['integer', 'number'], true)) {
+                $type = $type === 'integer' ? $type : $branchType;
+
+                continue;
+            }
+            if ($type !== '' && $type !== $branchType) {
+                $this->invalid($path, 'Incompatible allOf types.');
+            }
+            $type = $branchType;
+        }
+        if (!in_array($type, ['', 'object', 'array'], true)) {
+            return $this->scalarIntersection($type, $parts, $path);
+        }
+
+        return null;
+    }
+
+    private function allOf(Schema $schema, string $path): mixed
+    {
+        $scalar = $this->scalarSchema($schema, $path);
+        if ($scalar !== null) {
+            return $this->value($scalar, $path);
+        }
+
         $merged = [];
         foreach (array_values($schema->allOf) as $index => $branch) {
             $value = $this->value($branch, sprintf('%s.allOf[%d]', $path, $index));
@@ -270,6 +331,48 @@ final class ResponseExampleGenerator
         }
 
         return [...$merged, ...$this->properties($schema, $path)] ?: new stdClass();
+    }
+
+    /**
+     * @param list<Schema> $parts
+     */
+    private function scalarIntersection(string $type, array $parts, string $path): Schema
+    {
+        $constraints = ['type' => $type];
+        foreach ($parts as $part) {
+            foreach (['minimum', 'maximum', 'minLength', 'maxLength', 'format', 'pattern', 'enum', 'example', 'default', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf'] as $key) {
+                if (!$this->isDefined($part->{$key})) {
+                    continue;
+                }
+                $value = $part->{$key};
+                if (($key === 'exclusiveMinimum' || $key === 'exclusiveMaximum') && is_bool($value)) {
+                    if (!$value) {
+                        continue;
+                    }
+                    $value = $key === 'exclusiveMinimum' ? $part->minimum : $part->maximum;
+                    if (!$this->isDefined($value)) {
+                        $this->invalid($path, 'Exclusive bound requires a matching numeric bound.');
+                    }
+                }
+                if (!array_key_exists($key, $constraints)) {
+                    $constraints[$key] = $value;
+
+                    continue;
+                }
+                if ($constraints[$key] !== $value) {
+                    $constraints[$key] = match ($key) {
+                        'minimum', 'minLength', 'exclusiveMinimum' => max($constraints[$key], $value),
+                        'maximum', 'maxLength', 'exclusiveMaximum' => min($constraints[$key], $value),
+                        'enum' => is_array($value) && is_array($constraints[$key])
+                            ? array_values(array_filter($constraints[$key], static fn ($item): bool => in_array($item, $value, true)))
+                            : $this->invalid($path, 'Conflicting allOf enums.'),
+                        default => $this->invalid($path, sprintf('Conflicting allOf constraint "%s".', $key)),
+                    };
+                }
+            }
+        }
+
+        return new Schema($constraints);
     }
 
     /**
@@ -340,17 +443,20 @@ final class ResponseExampleGenerator
             $this->invalid($path, 'Array minItems is greater than maxItems.');
         }
 
+        if ($minimum !== null && $minimum > self::MAX_EXAMPLE_ITEMS) {
+            $this->invalid($path, 'Array minimum exceeds the example size limit.');
+        }
         $items = $this->isDefined($schema->items) ? $schema->items : null;
-        $cyclic = $items !== null && is_string($items->ref) && in_array($items->ref, $this->refStack, true);
+        if ($items === null) {
+            return $minimum === null || $minimum === 0 ? [] : range(1, $minimum);
+        }
+        $cyclic = is_string($items->ref) && in_array($items->ref, $this->refStack, true);
 
         $minimum ??= min($cyclic ? 0 : 1, $maximum ?? 1);
-        $maximum = min($maximum ?? ($minimum + self::DEFAULT_ITEMS_SPAN), $cyclic ? $minimum : PHP_INT_MAX);
+        $maximum = min($maximum ?? ($minimum + self::DEFAULT_ITEMS_SPAN), $cyclic ? $minimum : self::MAX_EXAMPLE_ITEMS);
         $count = $this->randomizer->getInt($minimum, $maximum);
         if ($count === 0) {
             return [];
-        }
-        if ($items === null) {
-            $this->invalid($path, 'Array schemas must define items.');
         }
 
         $unique = $this->isDefined($schema->uniqueItems) && $schema->uniqueItems === true;
@@ -385,7 +491,7 @@ final class ResponseExampleGenerator
                 if ($schema->exclusiveMinimum && $minimum === null) {
                     $this->invalid($path, 'exclusiveMinimum requires minimum when expressed as a boolean.');
                 }
-                if ($schema->exclusiveMinimum) {
+                if ($schema->exclusiveMinimum && (!$integer || (float) $minimum === (float) $schema->minimum)) {
                     $minimum = $this->step($minimum, 1, $integer, $path);
                 }
             } else {
@@ -398,7 +504,7 @@ final class ResponseExampleGenerator
                 if ($schema->exclusiveMaximum && $maximum === null) {
                     $this->invalid($path, 'exclusiveMaximum requires maximum when expressed as a boolean.');
                 }
-                if ($schema->exclusiveMaximum) {
+                if ($schema->exclusiveMaximum && (!$integer || (float) $maximum === (float) $schema->maximum)) {
                     $maximum = $this->step($maximum, -1, $integer, $path);
                 }
             } else {
@@ -407,8 +513,8 @@ final class ResponseExampleGenerator
             }
         }
 
-        $minimum ??= $maximum === null ? 0 : $maximum - self::DEFAULT_NUMBER_SPAN;
-        $maximum ??= $minimum + self::DEFAULT_NUMBER_SPAN;
+        $minimum ??= $maximum === null ? 0 : max($maximum, PHP_INT_MIN + self::DEFAULT_NUMBER_SPAN) - self::DEFAULT_NUMBER_SPAN;
+        $maximum ??= min($minimum, PHP_INT_MAX - self::DEFAULT_NUMBER_SPAN) + self::DEFAULT_NUMBER_SPAN;
         if ($minimum > $maximum) {
             $this->invalid($path, 'Numeric minimum is greater than maximum.');
         }
@@ -481,8 +587,7 @@ final class ResponseExampleGenerator
         $value = match ($format) {
             'date' => $this->randomDate()->format('Y-m-d'),
             'date-time' => $this->randomDate()->format('Y-m-d\TH:i:s\Z'),
-            // '@example.com' is 12 characters; size the local part so the bounds are met when they can be.
-            'email' => $this->randomString(max(1, $minimum - 12), max(1, ($maximum ?? max($minimum, 20)) - 12)) . '@example.com',
+            'email' => $this->randomEmail($minimum, $maximum),
             'uuid' => $this->randomUuid(),
             default => $this->randomString($minimum, $maximum ?? ($minimum + self::DEFAULT_LENGTH_SPAN)),
         };
@@ -506,6 +611,18 @@ final class ResponseExampleGenerator
         }
 
         return $value;
+    }
+
+    private function randomEmail(int $minimum, ?int $maximum): string
+    {
+        $maximum ??= max($minimum, 20);
+        $domain = match (true) {
+            $maximum >= 13 => '@example.com',
+            $maximum >= 6 => '@b.co',
+            default => '@b.c',
+        };
+
+        return $this->randomString(max(1, $minimum - strlen($domain)), min(64, $maximum - strlen($domain))) . $domain;
     }
 
     private function randomString(int $minimum, int $maximum): string
@@ -550,7 +667,12 @@ final class ResponseExampleGenerator
             $this->invalid($path, sprintf('Pattern "%s" uses unsupported syntax: only ASCII patterns are supported.', $pattern));
         }
         $body = str_starts_with($pattern, '^') ? substr($pattern, 1) : $pattern;
-        $body = str_ends_with($body, '$') ? substr($body, 0, -1) : $body;
+        if (str_ends_with($body, '$')) {
+            $prefix = substr($body, 0, -1);
+            if ((strlen($prefix) - strlen(rtrim($prefix, '\\'))) % 2 === 0) {
+                $body = $prefix;
+            }
+        }
         $tokenPattern = '/(\[[^\]]+\]|\\\\[dws]|\\\\.|[^\\\\\[\]{}+*?()|])(\{(\d+)(?:,(\d*))?\}|[+*?])?/u';
         $matched = preg_match_all($tokenPattern, $body, $tokens, PREG_SET_ORDER);
         if ($matched === false || $matched === 0) {
