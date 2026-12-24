@@ -100,6 +100,9 @@ class GenerateRoute extends Command
 
                 throw new RuntimeException($message);
             }
+            if ($namespaceName === '') {
+                continue;
+            }
             $controllers = $this->nameSpaceFindService->getClassesOfNameSpace($namespaceName);
             // Ensure Route::as() prefix composes hierarchical names with ->name().
             $group = $this->normalizeRouteNameGroup($group);
