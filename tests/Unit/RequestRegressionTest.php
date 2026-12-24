@@ -95,4 +95,25 @@ final class RequestRegressionTest extends TestCase
         $form->validateResolved();
         self::assertSame($file, $form->file);
     }
+    #[Test]
+    public function slashEscapingPreservesPatternsAndLaravelOverrides(): void
+    {
+        $form = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+
+            #[Property(type: 'string', pattern: '^\d+/\d+$')]
+            public string $fraction;
+
+            #[Property(type: 'string', pattern: '^a\/b/c$')]
+            public string $mixed;
+
+            #[Property(type: 'string', pattern: '^a/b$', x: ['pattern' => '~^x/y$~i'])]
+            public string $custom;
+        };
+        $rules = $form->rules();
+        self::assertTrue(Validator::make(['fraction' => '1/2', 'mixed' => 'a/b/c', 'custom' => 'X/y'], $rules)->passes());
+        self::assertFalse(Validator::make(['fraction' => '1-2'], $rules)->passes());
+        self::assertFalse(Validator::make(['custom' => 'a/b'], $rules)->passes());
+    }
 }

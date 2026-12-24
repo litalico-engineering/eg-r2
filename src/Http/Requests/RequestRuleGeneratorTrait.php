@@ -500,7 +500,9 @@ trait RequestRuleGeneratorTrait
         if (!$ignorePattern &&
             $schema->pattern !== Generator::UNDEFINED   /** @phpstan-ignore-line */
         ) {
-            $rules[] = sprintf('regex:/%s/', $schema->pattern);
+            // Skip escaped pairs so an existing \/ stays escaped.
+            $pattern = preg_replace('~\\\\.(*SKIP)(*F)|/~s', '\/', $schema->pattern);
+            $rules[] = sprintf('regex:/%s/', $pattern);
         }
 
         $names[] = $this->getPropertyName($schema);
