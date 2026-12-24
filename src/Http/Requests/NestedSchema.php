@@ -20,7 +20,7 @@ final class NestedSchema
     /**
      * @param list<string> $ancestors
      * @param class-string|null $fallbackBase
-     * @return ReflectionClass<object>|null
+     * @return ReflectionClass<object>|null The nested class, or null if the property should not be traversed.
      */
     public static function resolve(ReflectionProperty $property, array $ancestors, ?string $fallbackBase = null): ?ReflectionClass
     {
