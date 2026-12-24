@@ -17,6 +17,7 @@ use Random\Randomizer;
 use stdClass;
 use UnitEnum;
 use function abs;
+use function array_filter;
 use function array_is_list;
 use function array_key_exists;
 use function array_pop;
@@ -261,15 +262,41 @@ final class ResponseExampleGenerator
         return $target;
     }
 
-    private function allOf(Schema $schema, string $path): mixed
+    /**
+     * @param array<string, true> $seen
+     * @return list<Schema>
+     */
+    private function intersectionParts(Schema $schema, string $path, array $seen = []): array
     {
-        $type = $this->resolveType($schema);
-        $parts = [];
-        foreach ($schema->allOf as $branch) {
-            $part = $this->isDefined($branch->ref) && is_string($branch->ref) ? $this->target($branch->ref, $path) : $branch;
-            $parts[] = $part;
+        $parts = [$schema];
+        if (is_string($schema->ref) && $this->isDefined($schema->ref)) {
+            if (array_key_exists($schema->ref, $seen)) {
+                $this->invalid($path, 'Recursive $ref in allOf.');
+            }
+            $seen[$schema->ref] = true;
+            $parts = [...$parts, ...$this->intersectionParts($this->target($schema->ref, $path), $path, $seen)];
+        }
+        if ($this->isDefined($schema->allOf)) {
+            foreach ($schema->allOf as $branch) {
+                $parts = [...$parts, ...$this->intersectionParts($branch, $path, $seen)];
+            }
+        }
+
+        return $parts;
+    }
+
+    private function scalarSchema(Schema $schema, string $path): ?Schema
+    {
+        $type = '';
+        $parts = $this->intersectionParts($schema, $path);
+        foreach ($parts as $part) {
             $branchType = $this->resolveType($part);
             if ($branchType === '') {
+                continue;
+            }
+            if (in_array($type, ['integer', 'number'], true) && in_array($branchType, ['integer', 'number'], true)) {
+                $type = $type === 'integer' ? $type : $branchType;
+
                 continue;
             }
             if ($type !== '' && $type !== $branchType) {
@@ -278,7 +305,17 @@ final class ResponseExampleGenerator
             $type = $branchType;
         }
         if (!in_array($type, ['', 'object', 'array'], true)) {
-            return $this->scalarIntersection($type, [$schema, ...$parts], $path);
+            return $this->scalarIntersection($type, $parts, $path);
+        }
+
+        return null;
+    }
+
+    private function allOf(Schema $schema, string $path): mixed
+    {
+        $scalar = $this->scalarSchema($schema, $path);
+        if ($scalar !== null) {
+            return $this->value($scalar, $path);
         }
 
         $merged = [];
@@ -299,7 +336,7 @@ final class ResponseExampleGenerator
     /**
      * @param list<Schema> $parts
      */
-    private function scalarIntersection(string $type, array $parts, string $path): mixed
+    private function scalarIntersection(string $type, array $parts, string $path): Schema
     {
         $constraints = ['type' => $type];
         foreach ($parts as $part) {
@@ -307,21 +344,35 @@ final class ResponseExampleGenerator
                 if (!$this->isDefined($part->{$key})) {
                     continue;
                 }
+                $value = $part->{$key};
+                if (($key === 'exclusiveMinimum' || $key === 'exclusiveMaximum') && is_bool($value)) {
+                    if (!$value) {
+                        continue;
+                    }
+                    $value = $key === 'exclusiveMinimum' ? $part->minimum : $part->maximum;
+                    if (!$this->isDefined($value)) {
+                        $this->invalid($path, 'Exclusive bound requires a matching numeric bound.');
+                    }
+                }
                 if (!array_key_exists($key, $constraints)) {
-                    $constraints[$key] = $part->{$key};
+                    $constraints[$key] = $value;
+
                     continue;
                 }
-                if ($constraints[$key] !== $part->{$key}) {
+                if ($constraints[$key] !== $value) {
                     $constraints[$key] = match ($key) {
-                        'minimum', 'minLength' => max($constraints[$key], $part->{$key}),
-                        'maximum', 'maxLength' => min($constraints[$key], $part->{$key}),
+                        'minimum', 'minLength', 'exclusiveMinimum' => max($constraints[$key], $value),
+                        'maximum', 'maxLength', 'exclusiveMaximum' => min($constraints[$key], $value),
+                        'enum' => is_array($value) && is_array($constraints[$key])
+                            ? array_values(array_filter($constraints[$key], static fn ($item): bool => in_array($item, $value, true)))
+                            : $this->invalid($path, 'Conflicting allOf enums.'),
                         default => $this->invalid($path, sprintf('Conflicting allOf constraint "%s".', $key)),
                     };
                 }
             }
         }
 
-        return $this->value(new Schema($constraints), $path);
+        return new Schema($constraints);
     }
 
     /**
