@@ -22,6 +22,17 @@ use function range;
 class ResponseExampleIntersectionTest extends TestCase
 {
     #[Test]
+    public function boundedEnumsOnlySampleEligibleValues(): void
+    {
+        $parts = [new SchemaAttribute(type: 'integer', enum: [1, 5, 10]), new SchemaAttribute(maximum: 5)];
+        foreach (range(0, 19) as $seed) {
+            $generator = new ResponseExampleGenerator(new OpenApi([]), [], new Randomizer(new Mt19937($seed)));
+            self::assertContains($generator->generate(new SchemaAttribute(allOf: $parts)), [1, 5]);
+        }
+        $this->checkDomain(new Items(allOf: $parts), [1, 5]);
+    }
+
+    #[Test]
     public function indirectCyclesUseTheTerminatingChoice(): void
     {
         $node = new SchemaAttribute(ref: '#/components/schemas/Node');
