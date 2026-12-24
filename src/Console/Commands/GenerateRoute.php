@@ -88,7 +88,7 @@ class GenerateRoute extends Command
             throw new RuntimeException($message);
         }
 
-        $names = [];
+        $groups = [];
         foreach ($namespaces as $group => $namespaceName) {
             if (!is_string($namespaceName)) {
                 $message = sprintf('Invalid configuration namespace. namespace: %s', var_export($namespaces, true));
@@ -96,16 +96,26 @@ class GenerateRoute extends Command
 
                 throw new RuntimeException($message);
             }
-            if ($namespaceName === '') {
+            $namespaceName = rtrim($namespaceName, '\\');
+            if ($namespaceName === '' || array_key_exists($namespaceName, $groups)) {
                 continue;
             }
+            $groups[$namespaceName] = is_string($group) ? $this->normalizeRouteNameGroup($group) : '';
+        }
+
+        $names = [];
+        foreach ($groups as $namespaceName => $group) {
             $controllers = $this->nameSpaceFindService->getClassesOfNameSpace($namespaceName);
-            // Ensure Route::as() prefix composes hierarchical names with ->name().
-            $group = is_string($group) ? $this->normalizeRouteNameGroup($group) : '';
+            foreach (array_keys($groups) as $child) {
+                if (!str_starts_with($child, $namespaceName . '\\')) {
+                    continue;
+                }
+                $controllers = array_values(array_filter($controllers, static fn (string $class): bool => !str_starts_with($class, $child . '\\')));
+            }
 
             $closure = new Closure();
             $bodies = $this->generateRoutes($controllers, $group, $names);
-            if (empty($bodies)) {
+            if ($bodies === '') {
                 continue;
             }
             $closure->setBody($bodies);

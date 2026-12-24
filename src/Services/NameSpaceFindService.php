@@ -3,105 +3,92 @@ declare(strict_types=1);
 
 namespace Litalico\EgR2\Services;
 
+use const JSON_THROW_ON_ERROR;
 use Composer\Autoload\ClassLoader;
-use Illuminate\Contracts\Filesystem\FileNotFoundException;
+use Illuminate\Filesystem\Filesystem;
 use InvalidArgumentException;
-use JsonException;
 use ReflectionClass;
-use ReflectionException;
 use RuntimeException;
-use function sprintf;
+use function array_keys;
+use function array_merge_recursive;
+use function str_starts_with;
 
-/**
- * A service class that provides functionality to search for classes within a given namespace.
- * @package Litalico\EgR2\Services
- */
 class NameSpaceFindService
 {
-    /**
-     * @var array<string, list<class-string>> $namespaceMap
-     */
-    private static array $namespaceMap = [];
-
-    /** @var string */
     public const DEFAULT_NAMESPACE = 'global';
 
-    /**
-     * @throws FileNotFoundException|ReflectionException|JsonException
-     */
+    private ClassLoader $loader;
+
+    /** @var array<string, string|list<string>> */
+    private array $directories;
+
     public function __construct()
     {
-        if (empty(self::$namespaceMap)) {
-            $this->traverseClasses();
-        }
+        $this->traverseClasses();
     }
 
-    /**
-     * Retrieves the namespace from the given class.
-     * If the class does not have a namespace, it returns a default namespace.
-     *
-     * @param class-string $class The class to retrieve the namespace from.
-     * @return string The namespace of the class, or the default namespace if the class does not have a namespace.
-     * @throws ReflectionException
-     */
-    private function getNameSpaceFromClass(string $class): string
-    {
-        $reflection = new ReflectionClass($class);
-
-        return $reflection->getNamespaceName() === ''
-            ? self::DEFAULT_NAMESPACE
-            : $reflection->getNamespaceName();
-    }
-
-    /**
-     * @return void
-     * @throws ReflectionException|FileNotFoundException|JsonException
-     */
     public function traverseClasses(): void
     {
-        $composer = require base_path() . '/vendor/autoload.php';
-        if (!($composer instanceof ClassLoader)) {
-            $message = sprintf('Invalid configuration composer. composer: %s', var_export($composer, true));
-
-            throw new RuntimeException($message);
+        $loader = require base_path('vendor/autoload.php');
+        if (!$loader instanceof ClassLoader) {
+            throw new RuntimeException('Invalid Composer autoloader.');
         }
+        $this->loader = $loader;
+        $json = (new Filesystem())->get(base_path('composer.json'));
+        /** @var array<string, array{'psr-4'?: array<string, string|list<string>>}> $composer */
+        $composer = json_decode($json, true, flags: JSON_THROW_ON_ERROR);
+        /** @var array<string, string|list<string>> $directories */
+        $directories = array_merge_recursive($composer['autoload']['psr-4'] ?? [], $composer['autoload-dev']['psr-4'] ?? []);
+        $this->directories = $directories;
+    }
 
-        $jsonContents = file_get_contents('composer.json');
-        if ($jsonContents === false) {
-            throw new FileNotFoundException('composer.json not found');
-        }
-        /** @var object{autoload: object{"psr-4": array<string, string>}} $composerJson */
-        $composerJson = json_decode($jsonContents);
-        $psr4 = $composerJson->autoload->{'psr-4'};
-
-        /** @var class-string $class */
-        foreach (array_keys($composer->getClassMap()) as $class) {
-            foreach ($psr4 as $namespace => $directory) {
-                if (str_starts_with($class, (string) $namespace)) {
-                    self::$namespaceMap[$this->getNameSpaceFromClass($class)][] = $class;
+    /** @return list<class-string> */
+    private function discover(string $namespace): array
+    {
+        $classes = [];
+        foreach ($this->loader->getClassMap() as $class => $file) {
+            if (!str_starts_with($class, $namespace) || !is_file($file)) {
+                continue;
+            }
+            foreach (array_keys($this->directories) as $prefix) {
+                if ($prefix === '' || !str_starts_with($class, $prefix)) {
+                    continue;
                 }
+                $classes[$class] = $class;
+
+                break;
             }
         }
+
+        $scanner = new Psr4ClassFinder($this->loader);
+        foreach ($scanner->find($this->directories, $namespace) as $class) {
+            $classes[$class] = $class;
+        }
+        ksort($classes);
+
+        return array_values(array_filter($classes, class_exists(...)));
     }
 
-    /**
-     * @return string[]
-     */
+    /** @return string[] */
     public function getNameSpaces(): array
     {
-        return array_keys(self::$namespaceMap);
-    }
-
-    /**
-     * @param string $namespace
-     * @return list<class-string>
-     */
-    public function getClassesOfNameSpace(string $namespace): array
-    {
-        if (!isset(self::$namespaceMap[$namespace])) {
-            throw new InvalidArgumentException("The Namespace $namespace does not exist.");
+        $namespaces = [];
+        foreach ($this->discover('') as $class) {
+            $namespace = (new ReflectionClass($class))->getNamespaceName();
+            $namespaces[$namespace === '' ? self::DEFAULT_NAMESPACE : $namespace] = true;
         }
 
-        return self::$namespaceMap[$namespace];
+        return array_keys($namespaces);
+    }
+
+    /** @return list<class-string> */
+    public function getClassesOfNameSpace(string $namespace): array
+    {
+        $classes = $this->discover(rtrim($namespace, '\\') . '\\');
+        if ($classes === []) {
+            throw new InvalidArgumentException("The Namespace {$namespace} does not exist.");
+        }
+
+        return $classes;
     }
 }
