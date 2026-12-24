@@ -15,7 +15,6 @@ use OpenApi\Generator;
 use ReflectionAttribute;
 use ReflectionClass;
 use ReflectionException;
-use ReflectionNamedType;
 use ReflectionProperty;
 use function in_array;
 use function iterator_to_array;
@@ -23,15 +22,6 @@ use function iterator_to_array;
 /**
  * A trait that automatically generates the attributes() method for Laravel FormRequest classes
  * based on OpenAPI Property/Schema/Parameter attributes.
- *
- * Processing flow:
- *  1. generateAttributeEntries() — iterates public properties of the FormRequest class
- *  2. flattenProperty()          — dispatches to one of 3 pattern methods:
- *       - flattenNestedFormRequest()  — nested class with #[Schema]
- *       - flattenPropertyAttribute()  — #[Property]
- *       - flattenSchemaAttribute()    — #[Schema] + optional #[Parameter]
- *  3. flattenSchema()            — recursively walks the schema tree and yields dot-notation entries
- *  4. resolveLabel()             — determines the localized display label based on nesting context
  *
  * @package Litalico\EgR2\Http\Requests
  * @phpstan-ignore-next-line
@@ -47,7 +37,7 @@ trait RequestAttributesGeneratorTrait
      */
     public function generatedAttributes(): array
     {
-        return iterator_to_array($this->generateAttributeEntries());
+        return iterator_to_array($this->generateAttributeEntries(new ReflectionClass($this), new AttributeMessageService()));
     }
 
     /**
@@ -72,92 +62,48 @@ trait RequestAttributesGeneratorTrait
     /**
      * Iterate public properties of the FormRequest class and yield attribute entries.
      *
+     * @param ReflectionClass<object> $class
+     * @param list<string> $ancestors
      * @return \Generator<string, string>
      * @throws ReflectionException
      */
-    private function generateAttributeEntries(): \Generator
-    {
-        $refClass = new ReflectionClass($this::class);
-        $messageService = new AttributeMessageService();
+    private function generateAttributeEntries(
+        ReflectionClass $class,
+        AttributeMessageService $messageService,
+        string $prefix = '',
+        array $ancestors = []
+    ): \Generator {
+        $ancestors[] = $class->getName();
+        foreach ($class->getProperties(ReflectionProperty::IS_PUBLIC) as $property) {
+            if ($property->isStatic()) {
+                continue;
+            }
+            $nested = NestedSchema::resolve($property, $ancestors);
+            if ($nested !== null) {
+                $path = $prefix . FieldNameResolver::resolve($property);
+                $attribute = $property->getAttributes(Property::class, ReflectionAttribute::IS_INSTANCEOF)[0] ?? null;
+                if ($attribute !== null) {
+                    $schema = $attribute->newInstance();
+                    if ($this->isDefined($schema->description) || $this->isDefined($schema->title)) {
+                        yield $path => $this->resolveDescription($schema);
+                    }
+                }
+                yield from $this->generateAttributeEntries($nested, $messageService, $path . '.', $ancestors);
 
-        foreach ($refClass->getProperties() as $phpProperty) {
-            if ($phpProperty->isPublic()) {
-                yield from $this->flattenProperty($phpProperty, $messageService);
+                continue;
+            }
+
+            $entries = $this->flattenPropertyAttribute($property, $messageService)
+                ?? $this->flattenSchemaAttribute($property, $messageService)
+                ?? [];
+            foreach ($entries as $name => $label) {
+                yield $prefix . $name => $label;
             }
         }
     }
 
     /**
-     * Resolve OpenAPI attributes on a single PHP property and return attribute entries.
-     *
-     * Three mutually exclusive patterns (checked in priority order, first match wins):
-     *  Pattern 1: Property type is a class with #[Schema] → nested FormRequest
-     *  Pattern 2: Property has #[Property] → self-contained field definition
-     *  Pattern 3: Property has #[Schema] + optional #[Parameter] → combined definition
-     *
-     * @param ReflectionProperty $phpProperty
-     * @param AttributeMessageService $messageService
-     * @return array<string, string>
-     * @throws ReflectionException
-     */
-    private function flattenProperty(ReflectionProperty $phpProperty, AttributeMessageService $messageService): array
-    {
-        return $this->flattenNestedFormRequest($phpProperty, $messageService)
-            ?? $this->flattenPropertyAttribute($phpProperty, $messageService)
-            ?? $this->flattenSchemaAttribute($phpProperty, $messageService)
-            ?? [];
-    }
-
-    /**
-     * Pattern 1: Property type is a class with #[Schema] on the class.
-     *
-     * Reads inner properties of the nested class and flattens them
-     * under the parent property name as a prefix.
-     *
-     * @param ReflectionProperty $phpProperty
-     * @param AttributeMessageService $messageService
-     * @return array<string, string>|null Null if this pattern does not apply
-     * @throws ReflectionException
-     */
-    private function flattenNestedFormRequest(ReflectionProperty $phpProperty, AttributeMessageService $messageService): ?array
-    {
-        $reflectionType = $phpProperty->getType();
-        if (
-            !$reflectionType instanceof ReflectionNamedType ||  // 先に型確認
-            $reflectionType->isBuiltin()                       // その後isBuiltin()を呼ぶ
-        ) {
-            return null;
-        }
-
-        $nestedClass = new ReflectionClass($reflectionType->getName());
-        if ($nestedClass->getAttributes(Schema::class) === []) {
-            return null;
-        }
-
-        $result = [];
-        $parentNames = [FieldNameResolver::resolve($phpProperty)];
-        foreach ($nestedClass->getProperties() as $innerProperty) {
-            $attributeProperties = $innerProperty->getAttributes(Property::class, ReflectionAttribute::IS_INSTANCEOF);
-            if ($attributeProperties !== []) {
-                /** @var Property $nestedSchemaProperty */
-                $nestedSchemaProperty = $attributeProperties[0]->newInstance();
-                $result += iterator_to_array($this->flattenSchema(
-                    $nestedSchemaProperty,
-                    $messageService,
-                    FieldNameResolver::resolve($innerProperty),
-                    $this->resolveDescription($nestedSchemaProperty),
-                    $parentNames,
-                    false,
-                    ''
-                ));
-            }
-        }
-
-        return $result;
-    }
-
-    /**
-     * Pattern 2: Property has #[Property] attribute.
+     * Property has #[Property] attribute.
      *
      * The Property attribute is self-contained with field name, description, and type.
      * The request field name is used as the attribute key.
@@ -188,7 +134,7 @@ trait RequestAttributesGeneratorTrait
     }
 
     /**
-     * Pattern 3: Property has #[Schema] with an optional #[Parameter].
+     * Property has #[Schema] with an optional #[Parameter].
      *
      * Schema provides structural info (type, maxLength, etc.).
      * Parameter provides the field name and a fallback description.

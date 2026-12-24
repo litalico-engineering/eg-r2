@@ -22,8 +22,8 @@ use OpenApi\Attributes\Parameter;
 use OpenApi\Attributes\Property;
 use OpenApi\Attributes\Schema;
 use OpenApi\Generator;
-use ReflectionAttribute;
 use ReflectionClass;
+use ReflectionEnum;
 use ReflectionException;
 use ReflectionNamedType;
 use ReflectionProperty;
@@ -51,55 +51,51 @@ trait RequestRuleGeneratorTrait
      */
     public function rules(): array
     {
-        return $this->convertRules();
+        return $this->convertRules(new ReflectionClass($this));
     }
 
     /**
-     * Converts OpenApiAttributes to Laravel Validation Rules and returns them as an array.
+     * @param ReflectionClass<object> $refClass
+     * @param list<string> $parents
+     * @param list<string> $ancestors
      * @return array<string, list<ConditionalRules|ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
-     * @throws ReflectionException
      */
-    private function convertRules(): array
+    private function convertRules(ReflectionClass $refClass, array $parents = [], array $ancestors = []): array
     {
         $rules = [];
-        $refClass = new ReflectionClass($this::class);
-        $requires = $this->parseSchemaRequired($refClass);
+        $ancestors[] = $refClass->getName();
+        $requires = NestedSchema::required($refClass);
 
         $errorMessages = [];
 
-        // property attribute
-        foreach ($refClass->getProperties() as $phpProperty) {
-            if (!$phpProperty->isPublic()) {
-                // Exclude inherited FormRequest-related Properties。
+        foreach ($refClass->getProperties(ReflectionProperty::IS_PUBLIC) as $phpProperty) {
+            if ($phpProperty->isStatic()) {
                 continue;
             }
-            $reflectionType = $phpProperty->getType();
-
-            if ($reflectionType instanceof ReflectionNamedType && !$reflectionType->isBuiltin()) {
-                // If it is a unique type, the schema is read and the rule is generated.
-                $typeName = $reflectionType->getName();
-                $nestedClass = new ReflectionClass($typeName);
-
-                $nestedRequires = $this->parseSchemaRequired($nestedClass);
-
-                $reflectionAttributes = $nestedClass->getAttributes(Schema::class);
-                if ($reflectionAttributes !== []) {
-                    $parentNames = [FieldNameResolver::resolve($phpProperty)];
-                    foreach ($nestedClass->getProperties() as $innerProperty) {
-                        if (!$innerProperty->isPublic()) {
-                            continue;
-                        }
-
-                        list($nestedRules) = $this->collectPropertyRules($innerProperty, $parentNames, $nestedRequires);
-                        $rules = $this->mergeRules($rules, $nestedRules);
-                    }
-
-                    continue;
+            $nested = NestedSchema::resolve($phpProperty, $ancestors);
+            if ($nested !== null) {
+                $name = FieldNameResolver::resolve($phpProperty);
+                $path = [...$parents, $name];
+                $constraints = [];
+                if (in_array($name, $requires, true)) {
+                    $constraints[] = $parents === [] ? 'present' : 'present_unless:' . implode('.', $parents) . ',null';
                 }
+                if ($phpProperty->getType()->allowsNull()) {
+                    $constraints[] = 'nullable';
+                }
+                $constraints[] = 'array';
+                $rules = $this->mergeRules($rules, [implode('.', $path) => $constraints]);
+                $rules = $this->mergeRules($rules, $this->convertRules($nested, $path, $ancestors));
+
+                continue;
             }
 
-            list($propertyRules, $definedSchemas) = $this->collectPropertyRules($phpProperty, [], $requires);
+            list($propertyRules, $definedSchemas) = $this->collectPropertyRules($phpProperty, $parents, $requires);
             $rules = $this->mergeRules($rules, $propertyRules);
+            // Nested DTOs historically allow wider PHP types than their input schema.
+            if ($parents !== []) {
+                continue;
+            }
             foreach ($definedSchemas as $definedSchema) {
                 $errorMessages = [
                     ...$errorMessages,
@@ -144,7 +140,7 @@ trait RequestRuleGeneratorTrait
                 if ($obj->property === Generator::UNDEFINED || $obj->property === '') { /** @phpstan-ignore-line */
                     $obj->property = FieldNameResolver::resolveParameterOrPhpName($phpProperty);
                 }
-                $rules = $this->mergeRules($rules, $this->parseSchema($obj, $parentNames, $requires));
+                $rules = $this->mergeRules($rules, $this->parseField($obj, $parentNames, $requires));
                 $definedSchemas[] = $obj;
             } elseif ($obj instanceof Schema) {
                 $schemas[] = $obj;
@@ -172,12 +168,36 @@ trait RequestRuleGeneratorTrait
                     }
                     $targetSchema->merge([$parameter]);
                 }
-                $rules = $this->mergeRules($rules, $this->parseSchema($targetSchema, $parentNames, $schemaRequires));
+                $rules = $this->mergeRules($rules, $this->parseField($targetSchema, $parentNames, $schemaRequires));
                 $definedSchemas[] = $targetSchema;
             }
         }
 
         return [$rules, $definedSchemas];
+    }
+
+    /**
+     * @param array<string> $parents
+     * @param array<string> $requires
+     * @return array<string, list<ConditionalRules|ValidationRule|LegacyRule|InvokableRule|Enum|In|int|string>>
+     */
+    private function parseField(AnnotationSchema $schema, array $parents, array $requires): array
+    {
+        if ($parents === []) {
+            return $this->parseSchema($schema, [], $requires);
+        }
+
+        $rules = $this->parseSchema($schema, $parents);
+        $name = $this->getPropertyName($schema);
+        if (in_array($name, $requires, true)) {
+            // required_with ignores an empty parent, which still needs its required children.
+            $presence = SchemaTypeResolver::acceptsNull($schema) || in_array(SchemaTypeResolver::baseType($schema), ['object', 'array'], true)
+                ? 'present_unless' : 'required_unless';
+            $parent = implode('.', $parents);
+            array_unshift($rules["{$parent}.{$name}"], "{$presence}:{$parent},null");
+        }
+
+        return $rules;
     }
 
     /**
@@ -194,43 +214,6 @@ trait RequestRuleGeneratorTrait
         }
 
         return $rules + $newRules;
-    }
-
-    /**
-     * Parses the required fields from the given reflection class's Schema.
-     * This method recursively checks parent classes and traits.
-     * It returns an array of required fields.
-     * @template T of ReflectionClass
-     * @param ReflectionClass $refClass The reflection class to parse the required fields from.
-     * @return array<string> The required fields parsed from the Schema of the given reflection class.
-     */
-    private function parseSchemaRequired(ReflectionClass $refClass): array
-    {
-        $parent = $refClass->getParentClass();
-        $requires = $parent === false ? [] : $this->parseSchemaRequired($parent);
-
-        // Obtain the trait attributes. This is necessary because class attributes cannot refer to inherited class attributes.
-        $traits = $refClass->getTraits();
-        foreach ($traits as $trait) {
-            $requires = [
-                ...$requires,
-                ...$this->parseSchemaRequired($trait),
-            ];
-        }
-
-        // Process the attributes of the reflection class itself.
-        foreach ($refClass->getAttributes(Schema::class, ReflectionAttribute::IS_INSTANCEOF) as $attribute) {
-            $obj = $attribute->newInstance();
-            if ($obj->required !== Generator::UNDEFINED) {
-                /** @phpstan-ignore-line */
-                $requires = [
-                    ...$requires,
-                    ...$obj->required,
-                ];
-            }
-        }
-
-        return array_values(array_unique($requires));
     }
 
     /**
@@ -253,6 +236,9 @@ trait RequestRuleGeneratorTrait
             return [];
         }
         $propertyTypeName = $propertyType->getName();
+        if (enum_exists($propertyTypeName)) {
+            $propertyTypeName = (new ReflectionEnum($propertyTypeName))->getBackingType()?->getName() ?? $propertyTypeName;
+        }
         $isPropertyNullable = $propertyType->allowsNull();
 
         $errorMessages = [];
