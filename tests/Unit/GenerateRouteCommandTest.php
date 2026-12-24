@@ -8,6 +8,7 @@ use Litalico\EgR2\Services\NameSpaceFindService;
 use Mockery;
 use PHPUnit\Framework\Attributes\Test;
 use RuntimeException;
+use Tests\Fixtures\Routes\AuthController;
 use Tests\Fixtures\Security\CompositeMultiScopesSecurityController;
 use Tests\Fixtures\Security\CompositeSecurityController;
 use Tests\Fixtures\Security\MultipleRequirementsSecurityController;
@@ -17,6 +18,43 @@ use Tests\TestCase;
 
 class GenerateRouteCommandTest extends TestCase
 {
+    #[Test]
+    public function optional_security_respects_order_and_preserves_required_authentication(): void
+    {
+        $path = $this->runCommandWithControllers([AuthController::class], [
+            'mapping' => ['bearerAuth' => 'auth:api'],
+            'multiple_requirements_policy' => 'warning_first',
+        ]);
+        require $path;
+        $routes = app('router')->getRoutes();
+        $routes->refreshNameLookups();
+        self::assertSame([], $routes->getByName('api.first')->middleware());
+        self::assertSame(['auth:api'], $routes->getByName('api.last')->middleware());
+        self::assertSame(['auth:api'], $routes->getByName('api.required')->middleware());
+    }
+
+    #[Test]
+    public function warning_skip_only_skips_the_alternatives(): void
+    {
+        $path = $this->runCommandWithControllers([AuthController::class], [
+            'mapping' => ['bearerAuth' => 'auth:api'],
+            'multiple_requirements_policy' => 'warning_skip',
+        ]);
+        require $path;
+        $routes = app('router')->getRoutes();
+        $routes->refreshNameLookups();
+        self::assertSame([], $routes->getByName('api.first')->middleware());
+        self::assertSame([], $routes->getByName('api.last')->middleware());
+        self::assertSame(['auth:api'], $routes->getByName('api.required')->middleware());
+    }
+
+    #[Test]
+    public function optional_security_is_refused_by_the_error_policy(): void
+    {
+        $this->expectExceptionMessage('multiple requirement objects at /first');
+        $this->runCommandWithControllers([AuthController::class], ['mapping' => ['bearerAuth' => 'auth:api']]);
+    }
+
     #[Test]
     public function repeated_generation_replaces_the_previous_group_with_unprefixed_list_routes(): void
     {
