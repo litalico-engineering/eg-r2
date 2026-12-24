@@ -259,7 +259,7 @@ trait RequestRuleGeneratorTrait
             'integer' => ['int'],
             'boolean' => ['bool'],
             'number' => ['float', 'int'],
-            'array', 'object' => ['array'],
+            'object' => ['array', 'object'],
             default => [$schemaTypeName],
         };
         if (is_string($schemaTypeName) && !in_array($propertyTypeName, $allowedTypes, true)) {

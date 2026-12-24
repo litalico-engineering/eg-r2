@@ -18,6 +18,24 @@ use Tests\TestCase;
 final class RequestRegressionTest extends TestCase
 {
     #[Test]
+    public function objectPropertiesReceiveValidatedObjects(): void
+    {
+        $form = new class extends FormRequest
+        {
+            use RequestRuleGeneratorTrait;
+            use FormRequestPropertyHandlerTrait;
+
+            #[Property(type: 'object')]
+            public object $details;
+        };
+        $form->setContainer($this->app);
+        $form->merge(['details' => ['name' => 'Alice']]);
+        $form->validateResolved();
+        self::assertSame('Alice', $form->details->name);
+        self::assertFalse(Validator::make(['details' => 'bad'], $form->rules())->passes());
+    }
+
+    #[Test]
     public function freeFormObjectsAndMapsValidateOnlyTheirContainer(): void
     {
         $form = new class extends FormRequest
