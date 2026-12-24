@@ -70,7 +70,7 @@ trait RequestRuleGeneratorTrait
             }
             $reflectionType = $phpProperty->getType();
 
-            if ($reflectionType !== null && !$reflectionType->isBuiltin()) {
+            if ($reflectionType instanceof ReflectionNamedType && !$reflectionType->isBuiltin()) {
                 // If it is a unique type, the schema is read and the rule is generated.
                 $typeName = $reflectionType->getName();
                 $nestedClass = new ReflectionClass($typeName);
@@ -101,7 +101,7 @@ trait RequestRuleGeneratorTrait
                     ...$this->checkDiffInPropertyAndSchema(
                         $phpProperty,
                         SchemaTypeResolver::acceptsNull($definedSchema),
-                        SchemaTypeResolver::baseType($definedSchema)
+                        ($definedSchema->x['mimes'] ?? null) !== null ? null : SchemaTypeResolver::baseType($definedSchema)
                     ),
                 ];
             }
@@ -242,8 +242,10 @@ trait RequestRuleGeneratorTrait
         bool $schemaNullable,
         string|array|null $schemaTypeName,
     ): array {
-        /** @var ReflectionNamedType $propertyType */
         $propertyType = $property->getType();
+        if (!$propertyType instanceof ReflectionNamedType) {
+            return [];
+        }
         $propertyTypeName = $propertyType->getName();
         $isPropertyNullable = $propertyType->allowsNull();
 
@@ -253,13 +255,14 @@ trait RequestRuleGeneratorTrait
             $errorMessages[] = "{$property->getName()}: Nullable definitions are different in property and schema. ";
         }
 
-        if (
-            $schemaTypeName !== null
-            && (
-                ($propertyTypeName === 'array' && !in_array($schemaTypeName, ['array', 'object'], true))
-                || (is_string($schemaTypeName) && $propertyTypeName !== 'array' && !str_starts_with($schemaTypeName, $propertyTypeName))
-            )
-        ) {
+        $allowedTypes = match ($schemaTypeName) {
+            'integer' => ['int'],
+            'boolean' => ['bool'],
+            'number' => ['float', 'int'],
+            'array', 'object' => ['array'],
+            default => [$schemaTypeName],
+        };
+        if (is_string($schemaTypeName) && !in_array($propertyTypeName, $allowedTypes, true)) {
             $errorMessages[] = "{$property->getName()}: Type definitions are different in property and schema. ";
         }
 
@@ -304,6 +307,9 @@ trait RequestRuleGeneratorTrait
             $parentNames[] = $propertyName;
             /** @phpstan-ignore-next-line To determine the default value Generator::UNDEFINED */
             $objectRequires = is_array($schema->required) ? $schema->required : [];
+            if (!is_array($schema->properties)) {
+                return $result;
+            }
             foreach ($schema->properties as $innerProperty) {
                 $this->assertInlinePropertyHasName($innerProperty, $parentNames);
                 $result = $this->mergeRules($result, $this->parseSchema($innerProperty, $parentNames, $objectRequires));
@@ -381,7 +387,7 @@ trait RequestRuleGeneratorTrait
         }
 
         // Specify the type of the schema
-        if (in_array($type, ['string', 'number', 'integer', 'boolean', 'array', 'object'], true)) {
+        if (($schema->x['mimes'] ?? null) === null && in_array($type, ['string', 'number', 'integer', 'boolean', 'array', 'object'], true)) {
             if ($type === 'number') {
                 $rules[] = 'numeric';
             } elseif ($type === 'object') {
@@ -409,8 +415,6 @@ trait RequestRuleGeneratorTrait
                     $schema->pattern = Generator::UNDEFINED; /** @phpstan-ignore-line */
                 }
                 if ($ruleName === 'mimes') {
-                    // Overwrite type specification to file
-                    array_pop($rules);
                     $rules[] = 'file';
                     $rules[] = "$ruleName:$rule";
                 }

@@ -77,7 +77,8 @@ trait FormRequestPropertyHandlerTrait
 
         if (
             $requestValue !== null &&
-            $propertyType !== null &&
+            $propertyType instanceof ReflectionNamedType &&
+            !is_object($requestValue) &&
             !$propertyType->isBuiltin()
         ) {
             return $this->initializationFormRequest($propertyType->getName(), $validator, $fieldName);
