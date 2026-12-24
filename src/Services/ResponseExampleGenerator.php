@@ -22,6 +22,7 @@ use function array_filter;
 use function array_is_list;
 use function array_key_exists;
 use function array_pop;
+use function array_replace;
 use function array_slice;
 use function array_values;
 use function bin2hex;
@@ -175,7 +176,7 @@ final class ResponseExampleGenerator
 
         return match ($type) {
             '' => new stdClass(),
-            'object' => $this->properties($schema, $path) ?: new stdClass(),
+            'object' => $this->objectValue($this->properties($schema, $path)),
             'array' => $this->arrayValue($schema, $path),
             'string' => $this->stringValue($schema, $path),
             'integer', 'number' => $this->number($schema, $path),
@@ -366,16 +367,13 @@ final class ResponseExampleGenerator
         $merged = [];
         foreach (array_values($schema->allOf) as $index => $branch) {
             $value = $this->value($branch, sprintf('%s.allOf[%d]', $path, $index));
-            if ($value instanceof stdClass) {
-                continue;
-            }
-            if (!is_array($value) || array_is_list($value)) {
+            if (!$value instanceof stdClass && (!is_array($value) || array_is_list($value))) {
                 $this->invalid($path, 'allOf branches must generate objects.');
             }
-            $merged = [...$merged, ...$value];
+            $merged = array_replace($merged, (array) $value);
         }
 
-        return [...$merged, ...$this->properties($schema, $path)] ?: new stdClass();
+        return $this->objectValue(array_replace($merged, $this->properties($schema, $path)));
     }
 
     /**
@@ -421,6 +419,30 @@ final class ResponseExampleGenerator
     }
 
     /**
+     * @param array<mixed> $properties
+     * @return array<mixed>|stdClass
+     */
+    private function objectValue(array $properties): array|stdClass
+    {
+        return array_is_list($properties) ? (object) $properties : $properties;
+    }
+
+    private function writeOnly(Schema $property, string $path): bool
+    {
+        $seen = [];
+        while ($property->writeOnly !== true) {
+            $ref = $property->ref;
+            if (!$this->isDefined($ref) || !is_string($ref) || array_key_exists($ref, $seen)) {
+                return false;
+            }
+            $seen[$ref] = true;
+            $property = $this->target($ref, $path);
+        }
+
+        return true;
+    }
+
+    /**
      * @return array<string, mixed>
      */
     private function properties(Schema $schema, string $path): array
@@ -434,7 +456,7 @@ final class ResponseExampleGenerator
             if (!$this->isDefined($property->property) || $property->property === '') {
                 $this->invalid($path, 'Object properties must define a property name.');
             }
-            if ($this->isDefined($property->writeOnly) && $property->writeOnly === true) {
+            if ($this->writeOnly($property, $path . '.' . $property->property)) {
                 continue;
             }
             $example[$property->property] = $this->value($property, $path . '.' . $property->property);

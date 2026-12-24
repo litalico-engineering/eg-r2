@@ -265,6 +265,15 @@ class ResponseExampleGeneratorTest extends TestCase
             new SchemaAttribute(properties: [new Property(property: 'a', example: 1)]),
             new SchemaAttribute(required: ['a']),
         ]), '{"a":1}'];
+        yield 'numeric key' => [new SchemaAttribute(properties: [new Property(property: '0', example: 'zero')]), '{"0":"zero"}'];
+        yield 'numeric allOf' => [new SchemaAttribute(allOf: [
+            new SchemaAttribute(properties: [new Property(property: '0', example: 'zero')]),
+            new SchemaAttribute(properties: [new Property(property: '1', example: 'one')]),
+        ]), '{"0":"zero","1":"one"}'];
+        yield 'referenced writeOnly' => [new SchemaAttribute(properties: [
+            new Property(property: 'ref', ref: '#/components/schemas/Secret'),
+            new Property(property: 'visible', example: true),
+        ]), '{"visible":true}'];
         yield 'bare object' => [new SchemaAttribute(type: 'object'), '{}'];
         yield 'additionalProperties map' => [new SchemaAttribute(type: 'object', additionalProperties: new AdditionalProperties(type: 'string')), '{}'];
         yield 'only writeOnly properties' => [new SchemaAttribute(properties: [new Property(property: 'secret', type: 'string', writeOnly: true)]), '{}'];
