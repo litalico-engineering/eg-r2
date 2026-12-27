@@ -262,7 +262,7 @@ class GenerateRoute extends Command
                 $normalizedRequirement[$scheme] = $this->normalizeScopes($scopes);
             }
 
-            if ($normalizedRequirement !== []) {
+            if ($requirement === [] || $normalizedRequirement !== []) {
                 $normalized[] = $normalizedRequirement;
             }
         }
