@@ -60,7 +60,7 @@ class EgR2ServiceProvider extends ServiceProvider
     {
         $this->mergeConfigFrom(
             self::STUB_DIR.'/config/eg_r2.php',
-            'eg-r2-config'
+            'eg_r2'
         );
     }
 

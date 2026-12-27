@@ -14,9 +14,55 @@ use Tests\Fixtures\Security\MultipleRequirementsSecurityController;
 use Tests\Fixtures\Security\ResourceController;
 use Tests\Fixtures\Security\UndefinedSchemeSecurityController;
 use Tests\TestCase;
+use function count;
 
 class GenerateRouteCommandTest extends TestCase
 {
+    #[Test]
+    public function repeated_generation_replaces_the_previous_group_with_unprefixed_list_routes(): void
+    {
+        $path = $this->prepareRoutePath();
+        $service = Mockery::mock(NameSpaceFindService::class);
+        $service->shouldReceive('getClassesOfNameSpace')->with('Resources')->andReturn([ResourceController::class]);
+        $this->app->instance(NameSpaceFindService::class, $service);
+        config(['eg_r2.route_path' => $path, 'eg_r2.namespaces' => ['api' => 'Resources']]);
+        $this->artisan('eg-r2:generate-route')->assertSuccessful();
+        self::assertStringContainsString("Route::as('api.')", (string) file_get_contents($path));
+
+        config(['eg_r2.namespaces' => ['Resources']]);
+        chmod($path, 0o600);
+        $this->artisan('eg-r2:generate-route')->assertSuccessful();
+        clearstatcache(true, $path);
+        self::assertSame(0o600, fileperms($path) & 0o777);
+        require $path;
+        $routes = app('router')->getRoutes();
+        $routes->refreshNameLookups();
+        self::assertSame('resources/{id}', $routes->getByName('showResource')->uri());
+        self::assertNull($routes->getByName('api.showResource'));
+    }
+
+    #[Test]
+    public function unpublished_defaults_warn_and_generate_a_file_without_routes(): void
+    {
+        $path = $this->prepareRoutePath();
+        config(['eg_r2.route_path' => $path]);
+        $this->mock(NameSpaceFindService::class)->shouldNotReceive('getClassesOfNameSpace');
+
+        try {
+            $this->artisan('eg-r2:generate-route')
+                ->expectsOutputToContain('eg_r2.namespaces')
+                ->assertSuccessful();
+
+            self::assertStringStartsWith('<?php', (string) file_get_contents($path));
+            $routes = app('router')->getRoutes();
+            $before = count($routes);
+            require $path;
+            self::assertCount($before, $routes);
+        } finally {
+            unlink($path);
+        }
+    }
+
     #[Test]
     public function it_generates_middlewares_from_composite_and_mapping_order_is_preserved(): void
     {
