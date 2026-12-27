@@ -29,6 +29,7 @@ use function is_string;
 use function sprintf;
 use function str_contains;
 use function str_ends_with;
+use function strlen;
 use function trim;
 
 /**
@@ -91,6 +92,8 @@ class GenerateRoute extends Command
                 throw new RuntimeException($message);
             }
             if ($namespaceName === '') {
+                $this->warn('Skipping an empty namespace. Set eg_r2.namespaces to your controller namespaces.');
+
                 continue;
             }
             $controllers = $this->nameSpaceFindService->getClassesOfNameSpace($namespaceName);
@@ -112,7 +115,9 @@ class GenerateRoute extends Command
             $output .= $literal;
         }
 
-        File::replace($this->getRoutePath(), $output);
+        if (File::put($this->getRoutePath(), $output) !== strlen($output)) {
+            throw new RuntimeException('Failed to write the generated route file.');
+        }
 
         return self::SUCCESS;
     }
